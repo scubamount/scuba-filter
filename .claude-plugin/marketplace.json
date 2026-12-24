@@ -1,0 +1,13 @@
+{
+  "name": "scuba-filter",
+  "owner": {
+    "name": "scubamount"
+  },
+  "description": "Scuba Filter for Claude Code",
+  "plugins": [
+    {
+      "name": "scuba-filter",
+      "source": "./"
+    }
+  ]
+}

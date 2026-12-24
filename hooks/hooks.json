@@ -1,0 +1,52 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3",
+            "args": [
+              "-E",
+              "-s",
+              "${CLAUDE_PLUGIN_ROOT}/hook.py"
+            ],
+            "onFailure": "block"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3",
+            "args": [
+              "-E",
+              "-s",
+              "${CLAUDE_PLUGIN_ROOT}/hook.py"
+            ],
+            "onFailure": "block"
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3",
+            "args": [
+              "-E",
+              "-s",
+              "${CLAUDE_PLUGIN_ROOT}/hook.py"
+            ],
+            "onFailure": "block"
+          }
+        ]
+      }
+    ]
+  }
+}

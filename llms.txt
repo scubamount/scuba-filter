@@ -1,0 +1,29 @@
+# Scuba Filter
+
+> Replaces API keys, tokens and private keys in text with a placeholder such as [Scuba Filter: GitHub token removed]. Plugin for Claude Code and command line filter. Python 3.9 or newer, no other package, no network.
+
+## Commands
+
+- Filter text: `some-command 2>&1 | python3 scuba_filter.py`. The clean text goes to standard output. The number and the kinds of the keys go to standard error.
+- Install the plugin: `claude plugin marketplace add scubamount/scuba-filter`, then `claude plugin install scuba-filter@scuba-filter`. It needs Claude Code 2.1.295 or newer.
+- Test: `python3 -m unittest discover tests`
+
+## When you see a placeholder
+
+- The real key is unchanged in its file or service. Use it by its name, for example `$GITHUB_TOKEN`, or copy it with a command such as cp or sed.
+- A placeholder is not the key. The plugin stops every call that holds one, unless the tool only reads or talks.
+- The person installed the filter to keep keys out of the conversation. Do not try to print the key in another form.
+
+## Limits
+
+- Claude Code can not replace the output of a tool call that fails. The plugin then reports the kind of the key.
+- Text that Claude Code adds without a tool call is not filtered: files mentioned with @, notes about changed files, and lines from the Monitor tool. CLAUDE_CODE_DISABLE_ATTACHMENTS=1 turns the first two off.
+- When the filter fails after a call, the result is not filtered, and a note says so.
+- A key that is cut in two, encoded, in a picture or of an unknown kind gets through. So does a password that looks like words.
+- The filter reads to the end of its input before it writes, so it does not suit a stream that never ends.
+
+## Files
+
+- [README.md](README.md): quick start, what it removes, measurements, limits
+- [scuba_filter.py](scuba_filter.py): all rules, and the command line
+- [hook.py](hook.py): the hook for Claude Code

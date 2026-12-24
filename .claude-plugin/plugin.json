@@ -1,0 +1,20 @@
+{
+  "name": "scuba-filter",
+  "displayName": "Scuba Filter",
+  "version": "0.1.0",
+  "description": "Replaces API keys, tokens and private keys in the results of tool calls before Claude reads them",
+  "author": {
+    "name": "scubamount",
+    "url": "https://github.com/scubamount"
+  },
+  "homepage": "https://github.com/scubamount/scuba-filter",
+  "repository": "https://github.com/scubamount/scuba-filter",
+  "license": "Apache-2.0",
+  "keywords": ["security", "secrets", "redaction", "hooks"],
+  "engines": {
+    "claude-code": ">=2.1.295"
+  },
+  "network": {
+    "hosts": []
+  }
+}
