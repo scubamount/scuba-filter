@@ -177,13 +177,13 @@ def secrets(text, names, forms, any_value):
                 break
 
 
-def clean(text):
-    """Returns the text without keys, and the kind of each key that was replaced."""
+def clean(text, keep_lines=False):
+    """Returns the text without keys, and the kind of each key that was replaced. With keep_lines every other line keeps its number."""
     found = []
 
-    def placeholder(kind):
+    def placeholder(kind, key):
         found.append(kind)
-        return f"[Scuba Filter: {kind} removed]"
+        return f"[Scuba Filter: {kind} removed]" + "\n" * (key.count("\n") if keep_lines else 0)
 
     def by_shape(kind):
         def replace(match):
@@ -192,13 +192,13 @@ def clean(text):
                 return key  # a row of x, or the key in the documentation of AWS
             if kind == "API key" and not (looks_random(key) or re.search(r"(?=[A-Za-z]{0,15}\d)[A-Za-z0-9]{16}", key)):
                 return key  # a name such as sk-ssh-ed25519
-            return placeholder(kind)
+            return placeholder(kind, key)
         return replace
 
     def by_place(kind, places):
         parts, copied = [], 0
         for start, end in places:
-            parts += [text[copied:start], placeholder(kind)]
+            parts += [text[copied:start], placeholder(kind, text[start:end])]
             copied = end
         return "".join(parts) + text[copied:]
 

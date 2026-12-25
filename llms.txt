@@ -14,10 +14,16 @@
 - A placeholder is not the key. The plugin stops every call that holds one, unless the tool only reads or talks.
 - The person installed the filter to keep keys out of the conversation. Do not try to print the key in another form.
 
+## When a Read is stopped
+
+- The text is long and has a key in it. Read the parts that the message names, with offset and limit.
+- For a long notebook or a very long line, use a command such as jq, grep or sed. The plugin cleans what it prints.
+
 ## Limits
 
 - Claude Code can not replace the output of a tool call that fails. The plugin then reports the kind of the key.
 - Text that Claude Code adds without a tool call is not filtered: files mentioned with @, notes about changed files, and lines from the Monitor tool. CLAUDE_CODE_DISABLE_ATTACHMENTS=1 turns the first two off.
+- Claude Code gives a web page to a second model before the plugin sees it. The plugin cleans the answer of that model.
 - When the filter fails after a call, the result is not filtered, and a note says so.
 - A key that is cut in two, encoded, in a picture or of an unknown kind gets through. So does a password that looks like words.
 - The filter reads to the end of its input before it writes, so it does not suit a stream that never ends.

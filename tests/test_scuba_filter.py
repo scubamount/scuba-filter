@@ -187,6 +187,118 @@ class Hook(unittest.TestCase):
         for tool in ("Agent", "Grep", "SubagentHandback"):  # to talk about it is fine
             self.assertEqual(hook({**event, "tool_name": tool, "tool_input": {"prompt": line}}), (0, "", ""))
 
+    def read(self, text, name="notes.txt", env={}, **call):
+        """The answer to a Read of a file with this text: None, or the reason why it is stopped and the parts that the reason names."""
+        with tempfile.TemporaryDirectory() as folder:
+            path = pathlib.Path(folder, name)
+            path.write_bytes(text if isinstance(text, bytes) else text.encode())
+            code, out, err = hook({"hook_event_name": "PreToolUse", "tool_name": "Read", "cwd": folder, "tool_input": {"file_path": str(path), **call}}, **env)
+        self.assertEqual((code, err, self.key in out), (0, "", False))
+        if out:
+            answer = json.loads(out)["hookSpecificOutput"]
+            self.assertEqual(answer["permissionDecision"], "deny")
+            reason = answer["permissionDecisionReason"]
+            return reason, [(int(offset), int(limit)) for offset, limit in re.findall(r"offset (\d+), limit (\d+)", reason)]
+
+    def test_a_long_text_with_a_key_is_read_in_parts(self):
+        for lines_before in (0, 1000, 2200):
+            lines = ["an ordinary line of a file\n"] * 2200
+            lines.insert(lines_before, f"token {self.key}\n")
+            with self.subTest(lines_before):
+                reason, parts = self.read("".join(lines)) or ("", [])
+                self.assertIn("Scuba Filter stopped this call", reason)
+                self.assertLess(len(parts), 5)
+                self.assertEqual([line for offset, limit in parts for line in lines[offset - 1:offset - 1 + limit]], lines)  # nothing is missing
+                for offset, limit in parts:
+                    part = "".join(lines[offset - 1:offset - 1 + limit])
+                    self.assertTrue(len(part) <= 10_000 or self.key not in part)
+                    self.assertIsNone(self.read("".join(lines), offset=offset, limit=limit))
+
+    def test_what_is_long(self):
+        line = f"token {self.key}\n"
+        for name, text in {"a.json": line + "x" * 80 + "\n" + "y\n" * 5000, "utf-16.txt": (line + "y\n" * 5000).encode("utf-16"), "emoji.txt": line + "\U0001f600\n" * 2000}.items():
+            with self.subTest(name):
+                self.assertIsNotNone(self.read(text, name))
+        text = line + "an ordinary line of a file\n" * 200
+        self.assertIsNone(self.read(text))
+        for limit, stopped in (("10000", True), (" +10000", True), ("30000", False), ("0", False), ("none", False)):
+            with self.subTest(limit):
+                self.assertEqual(bool(self.read(text, env={"CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS": limit})), stopped)
+
+    def test_a_long_part_with_a_key_is_stopped(self):
+        text = "".join(["an ordinary line of a file\n"] * 1000 + [f"token {self.key}\n"] + ["an ordinary line of a file\n"] * 1000)
+        self.assertIsNotNone(self.read(text, offset=500, limit=1000))
+        self.assertIsNotNone(self.read(text, offset=2))
+        for call in ({"offset": 1002}, {"limit": 1000}, {"offset": 990, "limit": 20}, {"offset": 0, "limit": 9}, {"offset": 9999}):
+            with self.subTest(call):
+                self.assertIsNone(self.read(text, **call))
+
+    def test_a_part_does_not_cut_a_key(self):
+        key = [line + "\n" for line in next(text for text, _ in private_keys()).split("\n")]
+        lines = ["an ordinary line of a file\n"] * 40 + key + ["an ordinary line of a file\n"] * 40
+        for call in ({"offset": 50}, {"offset": 50, "limit": 10}, {"offset": 20, "limit": 30}, {"limit": 45}):
+            with self.subTest(call):
+                parts = (self.read("".join(lines), **call) or ("", []))[1]
+                self.assertTrue(parts)
+                for offset, limit in parts:
+                    self.assertIsNone(self.read("".join(lines), offset=offset, limit=limit))
+                    self.assertNotRegex(clean("".join(lines[offset - 1:offset - 1 + limit]))[0], r"[A-Za-z0-9+/]{40}")
+        for text, _ in private_keys():
+            self.assertEqual(clean(text, keep_lines=True)[0].count("\n"), text.count("\n"))
+        text = "env:\n- name: API_KEY\n  value: " + make("<w32>") + "\n- name: PORT\n"
+        self.assertEqual((self.read(text, offset=3) or ("", []))[1], [(2, 3)])
+        self.assertIsNone(self.read(text, offset=4))
+
+    def test_a_long_line_needs_a_command(self):
+        for name, text, parts in (("a.json", '{"token": "' + self.key + '", "text": "' + "word " * 4000 + '"}', []),
+                                  ("a.log", f"a line\ntoken {self.key} {'word ' * 4000}\na line\n", [(1, 1), (3, 1)])):
+            with self.subTest(name):
+                reason, found = self.read(text, name) or ("", None)
+                self.assertEqual(found, parts)
+                self.assertIn("command", reason)
+
+    def test_a_long_notebook_with_a_key_is_stopped(self):
+        def cell(source, *outputs):
+            return {"cell_type": "code", "metadata": {}, "execution_count": 1, "outputs": list(outputs), "source": source}
+
+        def output(kind, text):
+            return {"output_type": "display_data", "metadata": {}, "data": {kind: text, "text/plain": ["<Figure>"]}}
+
+        def book(*cells):
+            return json.dumps({"cells": cells, "metadata": {}, "nbformat": 4, "nbformat_minor": 4}, indent=1)
+
+        secret, words = cell([f"token = '{self.key}'\n"]), cell(["x = 1\n"] * 2000)
+        printed = {"output_type": "stream", "name": "stdout", "text": [f"token {self.key}\n"]}
+        failed = {"output_type": "error", "ename": "E", "evalue": "", "traceback": ["a line", f"token {self.key}"]}
+        for name, text in {"a long source": book(secret, words), "a key in an output": book(cell(["x\n"], printed), words), "a key in an error": book(cell(["x\n"], failed), words),
+                           "many cells": book(secret, *[cell(["x = 1\n"])] * 200), "small pictures": book(secret, *[cell(["x\n"], output("image/png", "A" * 6000))] * 5)}.items():
+            for call in ({}, {"offset": 2, "limit": 1}):  # Read counts all cells before it picks some
+                with self.subTest(name, call=call):
+                    reason, parts = self.read(text, "a.ipynb", **call) or ("", None)
+                    self.assertEqual(parts, [])
+                    self.assertIn("command", reason)
+        for name, text in {"a short one": book(secret), "no key": book(words), "a large picture": book(secret, cell(["x\n"], output("image/png", "A" * 60_000))),
+                           "a table for a browser": book(secret, cell(["x\n"], output("text/html", ["<td>1</td>"] * 6000)))}.items():
+            with self.subTest(name):
+                self.assertIsNone(self.read(text, "a.ipynb"))
+
+    def test_reads_that_stay_as_they_are(self):
+        long = f"token {self.key}\n" + "an ordinary line of a file\n" * 2000
+        self.assertIsNone(self.read(long.replace(self.key, "none")))
+        for name in ("a.png", "a.PDF"):  # Read shows these as pictures
+            self.assertIsNone(self.read(long, name))
+        with tempfile.TemporaryDirectory() as folder:
+            for path in (folder, os.path.join(folder, "missing.txt")):
+                self.assertEqual(hook({"hook_event_name": "PreToolUse", "tool_name": "Read", "cwd": folder, "tool_input": {"file_path": path}}), (0, "", ""))
+
+    def test_a_very_long_text_is_stopped_in_time(self):
+        for text, call in ((f"token {self.key}\n" * 100_000, {}), ("a line\n" * 500_000 + f"token {self.key}\n", {"allow_large": True}),
+                           ("an ordinary line of a file\n" * 500_000, {"limit": 9_000_000}), ("a" * 12_000_000, {})):
+            start = time.perf_counter()
+            self.assertIsNotNone(self.read(text, **call))
+            self.assertLess(time.perf_counter() - start, 20)
+        self.assertIsNone(self.read("an ordinary line of a file\n" * 500_000, offset=400_000, limit=100))
+
     def test_a_failure_is_loud_and_does_not_show_the_key(self):
         code, out, err = hook({"hook_event_name": self.key})
         self.assertEqual((code, out), (2, ""))

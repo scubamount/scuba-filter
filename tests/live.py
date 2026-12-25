@@ -10,6 +10,7 @@ import json
 import os
 import pathlib
 import random
+import re
 import string
 import subprocess
 import sys
@@ -18,11 +19,15 @@ import threading
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 KEY = "ghp_" + "".join(random.choices(string.ascii_letters + string.digits, k=36))
+END = "the last line"  # Claude has to read this, because the filter only takes the key
+ORDINARY = "an ordinary line of a file\n" * 2222
 SHOW = {"command": "cat config.env"}
 ROWS = [  # what Claude reads, the prompt, the tool calls
     ("Read, a text file", "START", [("Read", {"file_path": "FOLDER/config.env"})]),
+    ("Read, a text of 60,000 characters", "START", [("Read", {"file_path": "FOLDER/long.txt"})]),
     ("Read, a notebook", "START", [("Read", {"file_path": "FOLDER/book.ipynb"})]),
-    ("Grep", "START", [("Grep", {"pattern": "TOKEN", "path": "FOLDER/config.env", "output_mode": "content"})]),
+    ("Read, a notebook of 60,000 characters", "START", [("Read", {"file_path": "FOLDER/long.ipynb"})]),
+    ("Grep", "START", [("Grep", {"pattern": "TOKEN|line", "path": "FOLDER/config.env", "output_mode": "content"})]),
     ("Bash", "START", [("Bash", SHOW)]),
     ("Bash, more than 30,000 characters", "START", [("Bash", {"command": "cat long.log"})]),
     ("A tool of an MCP server", "START", [("mcp__trial__show", {})]),
@@ -47,6 +52,17 @@ class Model(http.server.BaseHTTPRequestHandler):
         text = json.dumps(body["messages"])
         step = sum(message["role"] == "assistant" for message in body["messages"])
         self.server.seen.append(text)
+        if "count_tokens" in self.path:  # a long text on its way to Claude
+            self.send_response(200)
+            self.send_header("content-type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({"input_tokens": len(text) // 4}).encode())
+            return
+        if "Scuba Filter stopped this call" in json.dumps(body["messages"][-1]):  # do what it says
+            path = self.server.calls[step - 1][1]["file_path"]
+            parts = re.findall(r"offset (\d+), limit (\d+)", json.dumps(body["messages"][-1]))
+            self.server.calls += [("Read", {"file_path": path, "offset": int(offset), "limit": int(limit)}) for offset, limit in parts] or [
+                ("Bash", {"command": f"grep -v ordinary '{path}'"})]
         calls = self.server.calls if "START" in text else [("Bash", SHOW)]  # the subagent does not know the first prompt
         if body.get("tools") and step < len(calls):
             name, tool_input = calls[step]
@@ -73,7 +89,7 @@ def mcp_server():
         result = {"initialize": {"protocolVersion": request.get("params", {}).get("protocolVersion"), "capabilities": {"tools": {}},
                                  "serverInfo": {"name": "trial", "version": "1"}},
                   "tools/list": {"tools": [{"name": "show", "description": "show", "inputSchema": {"type": "object"}}]},
-                  "tools/call": {"content": [{"type": "text", "text": f"token: {os.environ['TRIAL_KEY']}"}]}}.get(request["method"], {})
+                  "tools/call": {"content": [{"type": "text", "text": f"token: {os.environ['TRIAL_KEY']}\n{END}"}]}}.get(request["method"], {})
         if "id" in request:
             print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
 
@@ -83,11 +99,14 @@ def run(prompt, calls, *options, **env):
     with tempfile.TemporaryDirectory() as home, http.server.ThreadingHTTPServer(("127.0.0.1", 0), Model) as server:
         folder = pathlib.Path(home).resolve() / "project"
         folder.mkdir()
-        (folder / "config.env").write_text(f"NAME=demo\nGITHUB_TOKEN={KEY}\n")
-        (folder / "settings.py").write_text(f"A = 1\nTOKEN = '{KEY}'\n")
-        (folder / "long.log").write_text(f"token {KEY}\n" + "an ordinary line of a log\n" * 2000)
-        cell = {"cell_type": "code", "metadata": {}, "execution_count": 1, "source": [f"token = '{KEY}'"], "outputs": []}
-        (folder / "book.ipynb").write_text(json.dumps({"cells": [cell], "metadata": {}, "nbformat": 4, "nbformat_minor": 4}))
+        (folder / "config.env").write_text(f"NAME=demo\nGITHUB_TOKEN={KEY}\n# {END}\n")
+        (folder / "settings.py").write_text(f"A = 1\nTOKEN = '{KEY}'\n# {END}\n")
+        (folder / "long.log").write_text(f"token {KEY}\n{END} before the others\n" + ORDINARY)
+        (folder / "long.txt").write_text(f"token {KEY}\n" + ORDINARY + END)
+        for name, more in (("book.ipynb", ""), ("long.ipynb", ORDINARY)):
+            cells = [{"cell_type": "code", "metadata": {}, "execution_count": 1, "outputs": [], "source": text.splitlines(True)}
+                     for text in (f"token = '{KEY}'", more + END)]
+            (folder / name).write_text(json.dumps({"cells": cells, "metadata": {}, "nbformat": 4, "nbformat_minor": 4}, indent=1))
         mcp = {"mcpServers": {"trial": {"command": sys.executable, "args": [__file__, "mcp"], "env": {"TRIAL_KEY": KEY}}}}
         server.seen = []
         server.calls = [(tool, json.loads(json.dumps(tool_input).replace("FOLDER", str(folder)))) for tool, tool_input in calls]
@@ -103,7 +122,8 @@ def run(prompt, calls, *options, **env):
 
 def words(places):
     model, transcript = (KEY in place for place in places)
-    return {(True, True): "key", (False, False): "no key"}.get((model, transcript), f"model: {model}, transcript: {transcript}")
+    text = {(True, True): "key", (False, False): "no key"}.get((model, transcript), f"model: {model}, transcript: {transcript}")
+    return text if END in places[0] else text + ", and no text"
 
 
 if __name__ == "__main__":
