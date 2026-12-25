@@ -30,6 +30,13 @@ echo "GITHUB_TOKEN=ghp_$(openssl rand -hex 18)" > try.env
 claude "Show me try.env"
 ```
 
+To update it:
+
+```bash
+claude plugin marketplace update scuba-filter
+claude plugin update scuba-filter@scuba-filter
+```
+
 To take it out again:
 
 ```bash
@@ -58,18 +65,20 @@ The last line goes to standard error. To count what the filter would remove from
 
 Claude Code lets a plugin replace the result of every tool call that succeeds. A plugin can not change the output of a call that fails, or text that comes in without a tool result.
 
-This table comes from the real Claude Code 2.1.348 on macOS, and 2.1.355 gave the same. A small server on the same computer stood in for the model and kept what Claude Code sent. "Key" means that the key was in there and in the transcript.
+This table comes from the real Claude Code 2.1.348 on macOS, and 2.1.346, 2.1.347 and 2.1.358 gave the same. A small server on the same computer stood in for the model and kept what Claude Code sent. "Key" means that the key was in there and in the transcript.
 
 | What Claude reads | Without Scuba Filter | With Scuba Filter | With attachments off too |
 |---|---|---|---|
 | Read, a text file | key | no key | no key |
+| Read, a text of 60,000 characters | key | no key | no key |
 | Read, a notebook | key | no key | no key |
+| Read, a notebook of 60,000 characters | key | no key | no key |
 | Grep | key | no key | no key |
 | Bash | key | no key | no key |
 | Bash, more than 30,000 characters | key | no key | no key |
 | A tool of an MCP server | key | no key | no key |
 | A subagent that runs Bash | key | no key | no key |
-| A file that you mention with `@` | key | key | no key |
+| A file that you mention with `@` | key | key | no key, and no text |
 | A note about a file that changed after Claude edited it | key | key | no key |
 | Bash, a command that fails | key | key | key |
 | A line that the Monitor tool reports | key | key | key |
@@ -129,6 +138,7 @@ A missed key in the first nine rows looks like words to the filter, or a part of
 Claude Code starts `hook.py` before and after each tool call.
 
 - **Before a call** it looks for a placeholder in the input of every tool that can write or run something, MCP tools included. It stops such a call, because the placeholder could end up in place of your real key. It never approves a call. When Python is missing or the filter fails, Claude Code stops the call too.
+- **Before a Read** it also looks into the file. Claude Code counts a long text with its model before a plugin can change it. So when a text of more than 10,000 bytes has a key in it, the filter names the parts that Claude should read instead. No part begins or ends inside a key. For a long notebook or a very long line it points to a command such as `jq`.
 - **After a call** it cleans every text in the result and hands it back in the same form. When it finds nothing, it says nothing.
 - **After a failed call** it tells you and Claude which kind of key came through.
 
@@ -140,6 +150,7 @@ All rules are in `scuba_filter.py`. To add a kind of key, add a line to `KEYS` a
 
 - **A failed call.** The key reaches Claude and the transcript. The plugin tells you, so that you can replace the key.
 - **Text that no tool returned.** The filter does not see what you type or paste, and the output of your own `!` commands. The last four lines of the first table show more cases, and how to close two of them.
+- **A web page.** Claude Code gives the page to a second model before a plugin sees it. The filter cleans the answer of that model.
 - **Keys it can not know.** A key that is cut in two, encoded, in a picture, or of an unknown kind without a telling name gets through. Behind such a name, a value can stay when it has a space or fewer than 8 characters, when it looks like words, or when it has a sign such as `(` or `,` and stands in the middle of a line without quotes. An agent that wants the key can print it backwards.
 - **A filter that fails.** When it fails or runs out of time after a call, Claude reads the result as it is, with a note.
 - **Copies on your disk.** Claude Code saves a command output of more than about 30,000 characters in a file below `~/.claude/projects`. That file keeps the key. The documentation of Claude Code says that telemetry gets the original text too.

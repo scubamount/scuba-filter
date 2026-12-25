@@ -1,7 +1,7 @@
 {
   "name": "scuba-filter",
   "displayName": "Scuba Filter",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Replaces API keys, tokens and private keys in the results of tool calls before Claude reads them",
   "author": {
     "name": "scubamount",
