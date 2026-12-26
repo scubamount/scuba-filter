@@ -1,6 +1,6 @@
 # Scuba Filter
 
-> Replaces API keys, tokens and private keys in text with a placeholder such as [Scuba Filter: GitHub token removed]. Plugin for Claude Code and command line filter. Python 3.9 or newer, no other package, no network.
+> Scuba Filter masks recognized keys and tokens in successful Claude Code tool results. Failed calls can still expose them. The command line filter masks recognized secrets in text. Python 3.9 or newer, no other package, no network.
 
 ## Commands
 

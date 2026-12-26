@@ -2,9 +2,9 @@
 
 # Scuba Filter
 
-Replaces API keys, tokens and private keys in the output of a tool before your AI agent reads it.
+Scuba Filter masks recognized keys and tokens in successful Claude Code tool results. Failed calls can still expose them.
 
-An agent that opens a `.env` file sends every key in it to the model, and the keys stay in the transcript. With Scuba Filter the agent reads this:
+For example, if Claude Code reads a `.env` file, the plugin can replace a key with a placeholder. It cannot filter live Monitor messages. Here is what a filtered result looks like:
 
 ```text
 GITHUB_TOKEN=[Scuba Filter: GitHub token removed]
@@ -46,7 +46,7 @@ claude plugin marketplace remove scuba-filter
 
 ### Command line
 
-Text goes in, text without keys comes out.
+The command line filter replaces recognized secrets with placeholders.
 
 ```bash
 git clone https://github.com/scubamount/scuba-filter
