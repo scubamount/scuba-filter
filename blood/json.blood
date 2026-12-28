@@ -1,0 +1,435 @@
+// json.loads and json.dumps of Python, as far as their results differ from what a strict parser gives.
+// Strings are UTF-8 that may also hold lone surrogates.
+namespace filter
+
+// The name of the Python error that stops the original at the same place.
+pub struct Failed { name: str }
+
+@derive(Copy, Eq)
+pub enum Form { Null, True, False, Int, Real, Text, List, Dict }
+
+// A value, or the name of a member with its value right behind it.
+@derive(Copy)
+pub struct Node {
+    form: Form
+    cleaned: bool = false  // the text is in Json.cleaned, not in Json.pool
+    dead: bool = false     // a member whose name comes twice: the first one gets the last value
+    from: u64 = 0
+    to: u64 = 0
+    next: u64 = 0          // the node behind this value, or the next member
+    value: u64 = 0
+}
+
+pub struct Json { nodes: Vec<Node> = [], pool: std.bytes.Bytes, cleaned: std.bytes.Bytes }
+
+priv const DEEPEST: u64 = 130720  // where Python 3.15 on macOS gives up
+
+priv fn broken() -> Failed { Failed { name: "JSONDecodeError" } }
+
+priv fn after_space(src: [u8], from: u64) -> u64 {
+    let at = from
+    while at < src.len() && (src[at] == ' ' || src[at] == '\n' || src[at] == '\r' || src[at] == '\t') { at += 1 }
+    at
+}
+
+priv fn four(src: [u8], at: u64) -> u32 fails { Failed } {
+    if at + 4 > src.len() { fail broken() }
+    let n: u32 = 0
+    for c in src[at..at + 4] {
+        let digit = hex_digit(c)
+        if digit == 255 { fail broken() }
+        n = n * 16 + digit.to_u32()
+    }
+    n
+}
+
+// The place of the next quote, backslash or control character.
+priv fn plain_until(src: [u8], from: u64) -> u64 {
+    let at = from
+    while at < src.len() && src[at] != '"' && src[at] != '\\' && src[at] >= 32 { at += 1 }
+    at
+}
+
+// Reads a string. The place is behind the opening quote, and then behind the closing one.
+priv fn Json.read_text(mut j: Json, src: [u8], mut at: u64) -> Node fails { Failed } {
+    let from = j.pool.len()
+    while true {
+        let end = plain_until(src, at)
+        j.pool.push_bytes(src[at..end])
+        if end + 1 >= src.len() && (end >= src.len() || src[end] != '"') { fail broken() }
+        at = end + 1
+        if src[end] == '"' { break }
+        if src[end] != '\\' { fail broken() }
+        let c = src[at]
+        at += 1
+        match c {
+            '"' | '\\' | '/' => j.pool.push_byte(c)
+            'n' => j.pool.push_byte('\n')
+            't' => j.pool.push_byte('\t')
+            'r' => j.pool.push_byte('\r')
+            'b' => j.pool.push_byte(8)
+            'f' => j.pool.push_byte(12)
+            'u' => {
+                let code = four(src, at)?
+                at += 4
+                if code >= 0xd800 && code < 0xdc00 && at + 2 <= src.len() && src[at] == '\\' && src[at + 1] == 'u' {
+                    let low = four(src, at + 2)?
+                    if low >= 0xdc00 && low < 0xe000 {
+                        code = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00)
+                        at += 6
+                    }
+                }
+                push_code(mut j.pool, code)
+            }
+            _ => { fail broken() }
+        }
+    }
+    Node { form: .Text, from, to: j.pool.len() }
+}
+
+priv fn digits_until(src: [u8], from: u64) -> u64 {
+    let at = from
+    while at < src.len() && is_digit(src[at]) { at += 1 }
+    at
+}
+
+priv fn Json.read_number(mut j: Json, src: [u8], mut at: u64) -> Node fails { Failed } {
+    let from = at
+    let start = if src[at] == '-' { at + 1 } else { at }
+    let end = digits_until(src, start)
+    if end == start { fail broken() }
+    if src[start] == '0' { end = start + 1 }
+    let form = Form.Int
+    if end < src.len() && src[end] == '.' {
+        let behind = digits_until(src, end + 1)
+        if behind > end + 1 {
+            end = behind
+            form = .Real
+        }
+    }
+    if end < src.len() && src[end] | 32 == 'e' {
+        let first = if end + 1 < src.len() && (src[end + 1] == '+' || src[end + 1] == '-') { end + 2 } else { end + 1 }
+        let behind = digits_until(src, first)
+        if behind > first {
+            end = behind
+            form = .Real
+        }
+    }
+    if form == .Int && end - start > 4300 { fail Failed { name: "ValueError" } }
+    at = end
+    let place = j.pool.len()
+    j.pool.push_bytes(src[from..end])
+    Node { form, from: place, to: j.pool.len() }
+}
+
+priv fn Json.read_word(mut j: Json, src: [u8], mut at: u64) -> Node fails { Failed } {
+    for (word, form) in [("null", Form.Null), ("true", Form.True), ("false", Form.False), ("NaN", Form.Real), ("Infinity", Form.Real), ("-Infinity", Form.Real)] {
+        if std.bytes.starts_with(src[at..src.len()], word) {
+            at += word.len()
+            let from = j.pool.len()
+            j.pool.push_str(word)
+            return Node { form, from, to: j.pool.len() }
+        }
+    }
+    j.read_number(src, mut at)?
+}
+
+priv fn Json.read_name(mut j: Json, src: [u8], mut at: u64) fails { Failed } {
+    if at >= src.len() || src[at] != '"' { fail broken() }
+    at += 1
+    let node = j.read_text(src, mut at)?
+    node.value = j.nodes.len() + 1
+    j.nodes.push(node)
+    at = after_space(src, at)
+    if at >= src.len() || src[at] != ':' { fail broken() }
+    at = after_space(src, at + 1)
+}
+
+// A value begins here, whole or not.
+priv fn Json.read(mut j: Json, src: [u8]) fails { Failed } {
+    let open: Vec<u64> = []
+    let at = after_space(src, 0)
+    while true {
+        if at >= src.len() { fail broken() }
+        let c = src[at]
+        let form = if c == '{' { Form.Dict } else { Form.List }
+        if c == '{' || c == '[' {
+            if open.len() == DEEPEST { fail Failed { name: "RecursionError" } }
+            open.push(j.nodes.len())
+            j.nodes.push(Node { form })
+            at = after_space(src, at + 1)
+            if at >= src.len() { fail broken() }
+            if src[at] != c + 2 {
+                if form == .Dict { j.read_name(src, mut at)? }
+                continue
+            }
+        } else {
+            let node = if c == '"' { at += 1; j.read_text(src, mut at)? } else { j.read_word(src, mut at)? }
+            node.next = j.nodes.len() + 1
+            j.nodes.push(node)
+            at = after_space(src, at)
+        }
+        while true {
+            if open.is_empty() {
+                if after_space(src, at) != src.len() { fail broken() }
+                return
+            }
+            if at >= src.len() { fail broken() }
+            let top = open[open.len() - 1]
+            let dict = j.nodes[top].form == .Dict
+            if src[at] == ',' {
+                at = after_space(src, at + 1)
+                if dict { j.read_name(src, mut at)? }
+                break
+            }
+            if src[at] != (if dict { '}' } else { ']' }) { fail broken() }
+            j.nodes[top].next = j.nodes.len()
+            if dict { j.join_names(top) }
+            open.truncate(open.len() - 1)
+            at = after_space(src, at + 1)
+        }
+    }
+}
+
+// Links the members, and gives a name that comes twice its last value at its first place, as in Python.
+priv fn Json.join_names(mut j: Json, dict: u64) {
+    let names: Vec<u64> = []
+    let end = j.nodes[dict].next
+    let at = dict + 1
+    while at < end {
+        names.push(at)
+        j.nodes[at].next = j.nodes[at + 1].next
+        at = j.nodes[at].next
+    }
+    if names.len() < 2 { return }
+    let pool: [u8] = j.pool
+    let nodes: [Node] = j.nodes
+    names.sort_by { (a: u64, b: u64) -> std.Ordering => {
+        let order = std.bytes.cmp(pool[nodes[a].from..nodes[a].to], pool[nodes[b].from..nodes[b].to])
+        if order == .Equal { a.cmp(b) } else { order }
+    } }
+    let first = names[0]
+    for i in 1..names.len() {
+        let name = names[i]
+        if std.bytes.eq(j.bytes(first), j.bytes(name)) {
+            j.nodes[first].value = j.nodes[name].value
+            j.nodes[name].dead = true
+        } else { first = name }
+    }
+}
+
+pub fn Json.new(src: [u8]) -> Json fails { Failed } {
+    let j = Json { pool: std.bytes.Bytes.with_capacity(src.len()), cleaned: std.bytes.Bytes.new() }
+    j.read(src)?
+    j
+}
+
+pub fn Json.bytes(j: Json, node: u64) -> [u8] {
+    let n = j.nodes[node]
+    if n.cleaned { j.cleaned.view_range(n.from, n.to) } else { j.pool.view_range(n.from, n.to) }
+}
+
+pub fn Json.form(j: Json, node: u64) -> Form { j.nodes[node].form }
+
+pub fn Json.is_text(j: Json, node: u64, text: str) -> bool { j.form(node) == .Text && std.bytes.eq(j.bytes(node), text) }
+
+// The next member that counts, or the end of its dict.
+pub fn Json.live(j: Json, from: u64, end: u64) -> u64 {
+    let at = from
+    while at < end && j.nodes[at].dead { at = j.nodes[at].next }
+    at
+}
+
+// dict.get(name)
+pub fn Json.get(j: Json, dict: u64, name: str) -> Option<u64> {
+    let end = j.nodes[dict].next
+    let at = j.live(dict + 1, end)
+    while at < end {
+        if std.bytes.eq(j.bytes(at), name) { return .Some(j.nodes[at].value) }
+        at = j.live(j.nodes[at].next, end)
+    }
+    .None
+}
+
+// value[name]
+pub fn Json.item(j: Json, node: u64, name: str) -> u64 fails { Failed } {
+    if j.form(node) != .Dict { fail Failed { name: "TypeError" } }
+    let .Some(value) = j.get(node, name) else { fail Failed { name: "KeyError" } }
+    value
+}
+
+pub fn Json.size(j: Json, node: u64) -> u64 {
+    let end = j.nodes[node].next
+    let dict = j.form(node) == .Dict
+    let n: u64 = 0
+    let at = if dict { j.live(node + 1, end) } else { node + 1 }
+    while at < end {
+        n += 1
+        at = if dict { j.live(j.nodes[at].next, end) } else { j.nodes[at].next }
+    }
+    n
+}
+
+pub fn Json.real(j: Json, node: u64) -> f64 {
+    let text = j.bytes(node)
+    if text[0] == 'N' { return std.f64.NAN }
+    if text[0] == 'I' { return std.f64.INFINITY }
+    if text.len() > 1 && text[1] == 'I' { return std.f64.NEG_INFINITY }
+    std.num.parse_f64(std.text.from_utf8_lossy(text)) catch { std.Malformed { .. } => std.f64.NAN }
+}
+
+// Whether Python takes this value for True.
+pub fn Json.truth(j: Json, node: u64) -> bool {
+    match j.form(node) {
+        .Null | .False => false
+        .True => true
+        .Int => { let text = j.bytes(node); text[text.len() - 1] != '0' || text.len() > 2 || (text.len() == 2 && text[0] != '-') }
+        .Real => j.real(node) != 0.0
+        .Text => !j.bytes(node).is_empty()
+        .List | .Dict => j.size(node) > 0
+    }
+}
+
+// ---- Writing
+
+priv const HEX: [u8; 16] = b"0123456789abcdef"
+
+priv fn push_escape(mut out: std.bytes.Bytes, code: u32) {
+    out.push_str("\\u")
+    for shift in [12u32, 8, 4, 0] { out.push_byte(HEX[((code >> shift) & 15).to_u64()]) }
+}
+
+priv fn push_text(mut out: std.bytes.Bytes, text: [u8], ascii: bool) {
+    out.push_byte('"')
+    let copied: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let c = text[at]
+        if c >= 32 && c != '"' && c != '\\' && (c < 127 || !ascii) {
+            at += 1
+            continue
+        }
+        out.push_bytes(text[copied..at])
+        match c {
+            '"' => out.push_str("\\\"")
+            '\\' => out.push_str("\\\\")
+            '\n' => out.push_str("\\n")
+            '\r' => out.push_str("\\r")
+            '\t' => out.push_str("\\t")
+            8 => out.push_str("\\b")
+            12 => out.push_str("\\f")
+            _ => {
+                let char = letter(text, at)
+                if char.code < 0x10000 { push_escape(mut out, char.code) } else {
+                    push_escape(mut out, 0xd800 + ((char.code - 0x10000) >> 10))
+                    push_escape(mut out, 0xdc00 + ((char.code - 0x10000) & 0x3ff))
+                }
+                at += char.size - 1
+            }
+        }
+        at += 1
+        copied = at
+    }
+    out.push_bytes(text[copied..text.len()])
+    out.push_byte('"')
+}
+
+// repr() of a float: the shortest digits that give the same number, and an exponent below 0.0001 and from 1e16 on.
+priv fn push_real(mut out: std.bytes.Bytes, x: f64) {
+    if std.f64.is_nan(x) { return out.push_str("NaN") }
+    if std.f64.is_infinite(x) { return out.push_str(if x < 0.0 { "-Infinity" } else { "Infinity" }) }
+    let shown = std.text.show(x)
+    let text: [u8] = shown
+    let digits = std.bytes.Bytes.new()
+    let point: i64 = 0  // the place of the point in the digits
+    let seen_point = false
+    let at: u64 = 0
+    if text[0] == '-' {
+        out.push_byte('-')
+        at = 1
+    }
+    while at < text.len() && text[at] | 32 != 'e' {
+        if text[at] == '.' { seen_point = true } else {
+            if digits.len() > 0 || text[at] != '0' {
+                digits.push_byte(text[at])
+                if !seen_point { point += 1 }
+            } else if seen_point { point -= 1 }
+        }
+        at += 1
+    }
+    if at < text.len() {
+        let sign: i64 = if text[at + 1] == '-' { -1 } else { 1 }
+        let exponent: i64 = 0
+        for c in text[at + 1..text.len()] { if is_digit(c) { exponent = exponent * 10 + (c - '0').to_i64() } }
+        point += sign * exponent
+    }
+    while digits.len() > 0 && digits.byte(digits.len() - 1) == '0' { digits.truncate(digits.len() - 1) }
+    let n = digits.len().to_i64()
+    if n == 0 { return out.push_str("0.0") }
+    if point > -4 && point <= 16 {
+        if point <= 0 {
+            out.push_str("0.")
+            for _ in 0..(-point) { out.push_byte('0') }
+            out.push_bytes(digits)
+        } else {
+            for i in 0..point { out.push_byte(if i < n { digits.byte(i.to_u64()) } else { '0' }) }
+            out.push_byte('.')
+            if point < n { out.push_bytes(digits.view_range(point.to_u64(), digits.len())) } else { out.push_byte('0') }
+        }
+        return
+    }
+    out.push_byte(digits.byte(0))
+    if n > 1 {
+        out.push_byte('.')
+        out.push_bytes(digits.view_range(1, digits.len()))
+    }
+    let exponent = point - 1
+    out.push_str(if exponent < 0 { "e-" } else { "e+" })
+    let size = if exponent < 0 { -exponent } else { exponent }
+    if size < 10 { out.push_byte('0') }
+    out.push_i64(size)
+}
+
+@derive(Copy)
+priv struct Open { at: u64, end: u64, dict: bool, first: bool = true }
+
+// json.dumps(value, ensure_ascii=ascii)
+pub fn Json.push(j: Json, mut out: std.bytes.Bytes, root: u64, ascii: bool) {
+    let open: Vec<Open> = []
+    let node = root
+    while true {
+        let n = j.nodes[node]
+        match n.form {
+            .Null => out.push_str("null")
+            .True => out.push_str("true")
+            .False => out.push_str("false")
+            .Int => { let text = j.bytes(node); out.push_bytes(if std.bytes.eq(text, "-0") { "0" } else { text }) }
+            .Real => push_real(mut out, j.real(node))
+            .Text => push_text(mut out, j.bytes(node), ascii)
+            .List | .Dict => {
+                let dict = n.form == .Dict
+                out.push_byte(if dict { '{' } else { '[' })
+                open.push(Open { at: if dict { j.live(node + 1, n.next) } else { node + 1 }, end: n.next, dict })
+            }
+        }
+        while true {
+            if open.is_empty() { return }
+            let top = open.len() - 1
+            let here = open[top]
+            if here.at < here.end {
+                if !here.first { out.push_str(", ") }
+                open[top].first = false
+                open[top].at = if here.dict { j.live(j.nodes[here.at].next, here.end) } else { j.nodes[here.at].next }
+                node = here.at
+                if here.dict {
+                    push_text(mut out, j.bytes(here.at), ascii)
+                    out.push_str(": ")
+                    node = j.nodes[here.at].value
+                }
+                break
+            }
+            out.push_byte(if here.dict { '}' } else { ']' })
+            open.truncate(top)
+        }
+    }
+}

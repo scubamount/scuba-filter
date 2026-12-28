@@ -1,52 +1,17 @@
 {
+  "modules": ["./register.js"],
   "hooks": {
+    "SessionStart": [
+      { "hooks": [{ "type": "command", "command": ". \"$CLAUDE_PLUGIN_ROOT/hooks/build.sh\"", "shell": "bash", "timeout": 30 }] }
+    ],
     "PreToolUse": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3",
-            "args": [
-              "-E",
-              "-s",
-              "${CLAUDE_PLUGIN_ROOT}/hook.py"
-            ],
-            "onFailure": "block"
-          }
-        ]
-      }
+      { "hooks": [{ "type": "command", "command": ". \"$CLAUDE_PLUGIN_ROOT/hooks/run.sh\"", "shell": "bash", "onFailure": "block" }] }
     ],
     "PostToolUse": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3",
-            "args": [
-              "-E",
-              "-s",
-              "${CLAUDE_PLUGIN_ROOT}/hook.py"
-            ],
-            "onFailure": "block"
-          }
-        ]
-      }
+      { "hooks": [{ "type": "command", "command": ". \"$CLAUDE_PLUGIN_ROOT/hooks/run.sh\"", "shell": "bash", "onFailure": "block" }] }
     ],
     "PostToolUseFailure": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3",
-            "args": [
-              "-E",
-              "-s",
-              "${CLAUDE_PLUGIN_ROOT}/hook.py"
-            ],
-            "onFailure": "block"
-          }
-        ]
-      }
+      { "hooks": [{ "type": "command", "command": ". \"$CLAUDE_PLUGIN_ROOT/hooks/run.sh\"", "shell": "bash", "onFailure": "block" }] }
     ]
   }
 }

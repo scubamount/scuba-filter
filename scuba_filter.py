@@ -216,6 +216,9 @@ def summary(found):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--version"]:
+        print("Scuba Filter 0.1.3")
+        sys.exit(0)
     if sys.stdin.isatty():
         sys.exit(__doc__)
     result, kinds = clean(sys.stdin.buffer.read().decode("utf-8", "surrogateescape"))

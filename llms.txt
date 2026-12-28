@@ -5,8 +5,8 @@
 ## Commands
 
 - Filter text: `some-command 2>&1 | python3 scuba_filter.py`. The clean text goes to standard output. The number and the kinds of the keys go to standard error.
-- Install the plugin: `claude plugin marketplace add scubamount/scuba-filter`, then `claude plugin install scuba-filter@scuba-filter`. It needs Claude Code 2.1.295 or newer.
-- Test: `python3 -m unittest discover tests`
+- Install the plugin: `claude plugin marketplace add scubamount/scuba-filter`, then `claude plugin install scuba-filter@scuba-filter`. Use Claude Code with mods, `sh` and `python3`. With Blood 0.0.23 and Clang the first session builds a native hook.
+- Check the active checkout with the real Claude Code CLI and synthetic values: `python3 tests/live.py --redaction`. Python tests: `python3 -m unittest discover tests`.
 
 ## When you see a placeholder
 
@@ -21,10 +21,10 @@
 
 ## Limits
 
-- Claude Code can not replace the output of a tool call that fails. The plugin then reports the kind of the key.
-- Text that Claude Code adds without a tool call is not filtered: files mentioned with @, notes about changed files, and lines from the Monitor tool. CLAUDE_CODE_DISABLE_ATTACHMENTS=1 turns the first two off.
+- The hooks module masks recognized keys in `@` text files, changed-file notices, failed tool results and Monitor task notifications before storage and model delivery. These paths need an active module. Managed sessions can skip attachment hooks.
+- The plugin does not filter typed or pasted text, `!` commands or raw Monitor output files. The terminal and SDK stream may show the original error.
 - Claude Code gives a web page to a second model before the plugin sees it. The plugin cleans the answer of that model.
-- When the filter fails after a call, the result is not filtered, and a note says so.
+- If the module cannot run the filter or receives truncated output, it withholds that text. If the module is skipped or the command hook fails after a successful tool call, the original result can get through.
 - A key that is cut in two, encoded, in a picture or of an unknown kind gets through. So does a password that looks like words.
 - The filter reads to the end of its input before it writes, so it does not suit a stream that never ends.
 
@@ -32,4 +32,5 @@
 
 - [README.md](README.md): quick start, what it removes, measurements, limits
 - [scuba_filter.py](scuba_filter.py): all rules, and the command line
-- [hook.py](hook.py): the hook for Claude Code
+- [hook.py](hook.py): command hooks for Claude Code
+- [hooks/register.js](hooks/register.js): attached file text and failed tool results

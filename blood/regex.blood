@@ -1,0 +1,759 @@
+// The part of Python's regular expressions that the rules need, with the same order of search and the same matches.
+// Text is UTF-8 that may also hold lone surrogates, as Python strings do. A pattern that uses anything else stops the program.
+namespace filter
+
+priv const NONE: u64 = std.u64.MAX
+priv const MANY: u32 = std.u32.MAX
+
+pub struct Rule { pattern: str, ascii: bool, lines: bool }
+
+@derive(Copy, Eq)
+pub enum Op { End, Set, Byte, Rep, Lazy, Split, Jump, Init, Loop, LoopLazy, Open, Close, Ahead, Behind, Same, If, Start, Stop, StopLine }
+
+// x, y and z are the operands. The places to go to are counted from this step while a pattern is read, and from the first one after it.
+@derive(Copy)
+pub struct Step { op: Op, x: i32 = 0, y: i32 = 0, z: i32 = 0, least: u32 = 0, most: u32 = 0, a: u32 = 0, b: u32 = 0 }
+
+// A set of characters: a bit for each one of ASCII, and classes for the others.
+@derive(Copy)
+pub struct Set { low: u64 = 0, high: u64 = 0, wide: u32 = 0, not: bool = false }
+
+// What the next character must be for a step to have a chance.
+@derive(Copy)
+pub struct Hope { low: u64 = 0, high: u64 = 0, wide: bool = false, end: bool = false }
+
+pub struct Regex { code: Vec<Step> = [], sets: Vec<Set> = [], hopes: Vec<Hope> = [], groups: u32 = 0, loops: u32 = 0 }
+
+@derive(Copy)
+priv struct Flags { ascii: bool, lines: bool, fold: bool }
+
+priv const ALL: u32 = 1
+priv const IS_WORD: u32 = 2
+priv const NO_WORD: u32 = 4
+priv const IS_SPACE: u32 = 8
+priv const NO_SPACE: u32 = 16
+priv const IS_DIGIT: u32 = 32
+priv const NO_DIGIT: u32 = 64
+priv const LIKE_I: u32 = 128  // the letters outside ASCII that are the same as i, k and s when capitals do not count
+priv const LIKE_K: u32 = 256
+priv const LIKE_S: u32 = 512
+
+priv const EVERY: Hope = Hope { low: std.u64.MAX, high: std.u64.MAX, wide: true, end: true }
+
+// ---- Reading a pattern
+
+priv fn Set.add(mut s: Set, c: u8) {
+    if c < 64 { s.low = s.low | (1u64 << c.to_u64()) } else { s.high = s.high | (1u64 << (c.to_u64() - 64)) }
+}
+
+priv fn Set.ascii(s: Set, c: u8) -> bool {
+    let bits = if c < 64 { s.low } else { s.high }
+    (bits >> (c.to_u64() & 63)) & 1 != 0
+}
+
+priv fn is_word(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' }
+
+priv fn is_letter(c: u8) -> bool { (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') }
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+// \w, \d, \s and their opposites.
+priv fn Set.add_class(mut s: Set, class: u8, f: Flags) {
+    let not = class < 'a'
+    let kind = if not { class + 32 } else { class }
+    let c: u8 = 0
+    while c < 128 {
+        let hit = match kind {
+            'w' => is_word(c)
+            'd' => is_digit(c)
+            _ => (c >= 9 && c <= 13) || c == ' ' || (!f.ascii && c >= 28 && c <= 31)
+        }
+        if hit != not { s.add(c) }
+        c += 1
+    }
+    let wide = match kind { 'w' => if not { NO_WORD } else { IS_WORD }, 'd' => if not { NO_DIGIT } else { IS_DIGIT }, _ => if not { NO_SPACE } else { IS_SPACE } }
+    s.wide = s.wide | (if !f.ascii { wide } else if not { ALL } else { 0 })
+}
+
+// Adds the other case of each letter.
+priv fn Set.fold(mut s: Set, f: Flags) {
+    let c: u8 = 'A'
+    while c <= 'Z' {
+        if s.ascii(c) || s.ascii(c + 32) {
+            s.add(c)
+            s.add(c + 32)
+            if !f.ascii { s.wide = s.wide | (match c { 'I' => LIKE_I, 'K' => LIKE_K, 'S' => LIKE_S, _ => 0 }) }
+        }
+        c += 1
+    }
+}
+
+priv fn Regex.push_set(mut r: Regex, set: Set) {
+    r.code.push(Step { op: .Set, x: r.sets.len().to_i32() })
+    r.sets.push(set)
+}
+
+priv fn Regex.push_byte(mut r: Regex, c: u8, f: Flags) {
+    if f.fold && is_letter(c) {
+        let set = Set {}
+        set.add(c)
+        set.fold(f)
+        r.push_set(set)
+    } else { r.code.push(Step { op: .Byte, x: c.to_i32() }) }
+}
+
+priv fn hex(src: [u8], mut at: u64, digits: u64) -> u32 {
+    let n: u32 = 0
+    for _ in 0..digits {
+        n = n * 16 + hex_digit(src[at]).to_u32()
+        at += 1
+    }
+    n
+}
+
+priv fn hex_digit(c: u8) -> u8 {
+    if is_digit(c) { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { 255 }
+}
+
+// One character of ASCII that is written with a backslash. The place is behind the backslash.
+priv fn escaped(src: [u8], mut at: u64) -> u8 {
+    let c = src[at]
+    at += 1
+    match c {
+        'n' => '\n'
+        'r' => '\r'
+        't' => '\t'
+        'x' => hex(src, mut at, 2).to_u8()
+        _ => { assert !is_word(c); c }
+    }
+}
+
+priv fn is_class(c: u8) -> bool { c == 'w' || c == 'W' || c == 'd' || c == 'D' || c == 's' || c == 'S' }
+
+priv fn read_set(src: [u8], mut at: u64, f: Flags) -> Set {
+    let set = Set {}
+    if src[at] == '^' {
+        set.not = true
+        at += 1
+    }
+    let first = true
+    while first || src[at] != ']' {
+        first = false
+        let c = src[at]
+        at += 1
+        if c == '\\' {
+            if is_class(src[at]) {
+                set.add_class(src[at], f)
+                at += 1
+                continue
+            }
+            c = escaped(src, mut at)
+        }
+        let last = c
+        if src[at] == '-' && src[at + 1] != ']' {
+            at += 1
+            last = src[at]
+            at += 1
+            if last == '\\' { last = escaped(src, mut at) }
+        }
+        while c <= last {
+            set.add(c)
+            c += 1
+        }
+    }
+    at += 1
+    if f.fold { set.fold(f) }
+    if set.not {
+        set.low = set.low ^ std.u64.MAX
+        set.high = set.high ^ std.u64.MAX
+    }
+    set
+}
+
+priv fn number(src: [u8], mut at: u64) -> u32 {
+    let n: u32 = 0
+    while is_digit(src[at]) {
+        n = n * 10 + (src[at] - '0').to_u32()
+        at += 1
+    }
+    n
+}
+
+priv fn Regex.insert(mut r: Regex, at: u64, step: Step) {
+    r.code.push(step)
+    let i = r.code.len() - 1
+    while i > at {
+        r.code.swap(i, i - 1)
+        i -= 1
+    }
+}
+
+// Repeats what was read since `from`.
+priv fn Regex.repeat(mut r: Regex, src: [u8], mut at: u64, from: u64, f: Flags) {
+    if at == src.len() { return }
+    let least: u32 = 0
+    let most = MANY
+    match src[at] {
+        '*' => {}
+        '+' => { least = 1 }
+        '?' => { most = 1 }
+        '{' => {
+            at += 1
+            least = number(src, mut at)
+            most = least
+            if src[at] == ',' {
+                at += 1
+                most = if src[at] == '}' { MANY } else { number(src, mut at) }
+            }
+            assert src[at] == '}'
+        }
+        _ => { return }
+    }
+    at += 1
+    let lazy = at < src.len() && src[at] == '?'
+    if lazy { at += 1 }
+    let size = (r.code.len() - from).to_i32()
+    let one = r.code[from]
+    if size == 1 && (one.op == .Set || one.op == .Byte) {
+        if one.op == .Byte {
+            let set = Set {}
+            set.add(one.x.to_u8())
+            one.x = r.sets.len().to_i32()
+            r.sets.push(set)
+        }
+        r.code[from] = Step { op: if lazy { .Lazy } else { .Rep }, x: one.x, least, most }
+    } else if !lazy && least == 0 && most == 1 {
+        r.insert(from, Step { op: .Split, x: 1, y: size + 1 })
+    } else if !lazy && least == 0 && most == MANY {
+        r.insert(from, Step { op: .Split, x: 1, y: size + 2 })
+        r.code.push(Step { op: .Jump, x: -size - 1 })
+    } else if !lazy && least == 1 && most == MANY {
+        r.code.push(Step { op: .Split, x: -size, y: 1 })
+    } else {
+        r.insert(from, Step { op: if lazy { .LoopLazy } else { .Loop }, x: r.loops.to_i32(), y: 1, z: size + 2, least, most })
+        r.insert(from, Step { op: .Init, x: r.loops.to_i32() })
+        r.code.push(Step { op: .Jump, x: -size - 1 })
+        r.loops += 1
+    }
+}
+
+// How many characters these steps read. Only for what stands in a look behind.
+priv fn Regex.width(r: Regex, from: u64) -> u32 {
+    let n: u32 = 0
+    for step in r.code[from..r.code.len()] {
+        n += match step.op {
+            .Set | .Byte => 1u32
+            .Rep => { assert step.least == step.most; step.least }
+            _ => { assert false; 0u32 }
+        }
+    }
+    n
+}
+
+priv fn skip(src: [u8], mut at: u64, what: str) -> bool {
+    if !std.bytes.starts_with(src[at..src.len()], what) { return false }
+    at += what.len()
+    true
+}
+
+// Reads what stands behind an opening bracket, and the closing one.
+priv fn Regex.group(mut r: Regex, src: [u8], mut at: u64, mut f: Flags) {
+    let from = r.code.len()
+    if skip(src, mut at, "?:") {
+        r.any_of(src, mut at, f)
+    } else if skip(src, mut at, "?i)") {
+        f.fold = true
+        return
+    } else if skip(src, mut at, "?i:") {
+        r.any_of(src, mut at, Flags { fold: true, ..f })
+    } else if skip(src, mut at, "?-i:") {
+        r.any_of(src, mut at, Flags { fold: false, ..f })
+    } else if src[at] == '?' && (src[at + 1] == '=' || src[at + 1] == '!' || (src[at + 1] == '<')) {
+        let behind = src[at + 1] == '<'
+        at += if behind { 2 } else { 1 }
+        let not = src[at] == '!'
+        at += 1
+        r.code.push(Step { op: if behind { .Behind } else { .Ahead }, z: if not { 1 } else { 0 } })
+        r.any_of(src, mut at, f)
+        if behind { r.code[from].least = r.width(from + 1) }
+        r.code.push(Step { op: .End })
+        r.code[from].y = (r.code.len() - from).to_i32()
+    } else if skip(src, mut at, "?(") {
+        r.code.push(Step { op: .If, x: number(src, mut at).to_i32() })
+        assert src[at] == ')'
+        at += 1
+        r.row(src, mut at, mut f)
+        assert src[at] == ')'
+        r.code[from].y = (r.code.len() - from).to_i32()
+    } else {
+        if skip(src, mut at, "?P<") {
+            while src[at] != '>' { at += 1 }
+            at += 1
+        }
+        assert src[at] != '?'
+        r.groups += 1
+        let group = r.groups.to_i32()
+        r.code.push(Step { op: .Open, x: group })
+        r.any_of(src, mut at, f)
+        r.code.push(Step { op: .Close, x: group })
+    }
+    assert src[at] == ')'
+    at += 1
+}
+
+// Reads one piece after the other.
+priv fn Regex.row(mut r: Regex, src: [u8], mut at: u64, mut f: Flags) {
+    while at < src.len() && src[at] != '|' && src[at] != ')' {
+        let from = r.code.len()
+        let c = src[at]
+        at += 1
+        match c {
+            '(' => r.group(src, mut at, mut f)
+            '[' => { let set = read_set(src, mut at, f); r.push_set(set) }
+            '.' => r.push_set(Set { low: std.u64.MAX ^ (1u64 << 10), high: std.u64.MAX, wide: ALL })
+            '^' => r.code.push(Step { op: .Start })
+            '$' => r.code.push(Step { op: if f.lines { .StopLine } else { .Stop } })
+            '\\' => {
+                let next = src[at]
+                if is_class(next) {
+                    at += 1
+                    let set = Set {}
+                    set.add_class(next, f)
+                    r.push_set(set)
+                } else if next == 'A' {
+                    at += 1
+                    r.code.push(Step { op: .Start })
+                } else if next >= '1' && next <= '9' {
+                    r.code.push(Step { op: .Same, x: number(src, mut at).to_i32(), y: if f.fold { 1 } else { 0 } })
+                } else if next == 'u' {
+                    at += 1
+                    let letter = std.bytes.Bytes.new()
+                    push_code(mut letter, hex(src, mut at, 4))
+                    for byte in letter.view_of() { r.push_byte(byte, f) }
+                } else {
+                    let literal = escaped(src, mut at)
+                    r.push_byte(literal, f)
+                }
+            }
+            _ => r.push_byte(c, f)
+        }
+        r.repeat(src, mut at, from, f)
+    }
+}
+
+priv fn Regex.any_of(mut r: Regex, src: [u8], mut at: u64, f: Flags) {
+    let flags = f
+    let jumps: Vec<u64> = []
+    while true {
+        let from = r.code.len()
+        r.row(src, mut at, mut flags)
+        if at == src.len() || src[at] != '|' { break }
+        at += 1
+        r.insert(from, Step { op: .Split, x: 1, y: (r.code.len() - from).to_i32() + 2 })
+        jumps.push(r.code.len())
+        r.code.push(Step { op: .Jump })
+    }
+    for from in jumps { r.code[from].x = (r.code.len() - from).to_i32() }
+}
+
+priv fn Hope.or(a: Hope, b: Hope) -> Hope { Hope { low: a.low | b.low, high: a.high | b.high, wide: a.wide || b.wide, end: a.end || b.end } }
+
+priv fn Hope.and(a: Hope, b: Hope) -> Hope { Hope { low: a.low & b.low, high: a.high & b.high, wide: a.wide && b.wide, end: a.end && b.end } }
+
+priv fn Hope.can(h: Hope, text: [u8], at: u64) -> bool {
+    if at >= text.len() { return h.end }
+    let c = text[at]
+    if c < 64 { (h.low >> c.to_u64()) & 1 != 0 } else if c < 128 { (h.high >> (c.to_u64() & 63)) & 1 != 0 } else { h.wide }
+}
+
+// It may allow more than the pattern does, never less.
+priv fn Regex.hope(r: Regex, at: u64, depth: u64) -> Hope {
+    if depth > 40 { return EVERY }
+    let step = r.code[at]
+    match step.op {
+        .Set | .Rep | .Lazy => {
+            let set = r.sets[step.x.to_u64()]
+            let hope = Hope { low: set.low, high: set.high, wide: set.wide != 0 || set.not }
+            if step.op != .Set && step.least == 0 { hope.or(r.hope(at + 1, depth + 1)) } else { hope }
+        }
+        .Byte => {
+            let set = Set {}
+            if step.x < 128 { set.add(step.x.to_u8()) }
+            Hope { low: set.low, high: set.high, wide: step.x >= 128 }
+        }
+        .Split => r.hope(step.x.to_u64(), depth + 1).or(r.hope(step.y.to_u64(), depth + 1))
+        .Jump => r.hope(step.x.to_u64(), depth + 1)
+        .Init => if r.code[at + 1].least > 0 { r.hope(at + 2, depth + 1) } else { r.hope(at + 1, depth + 1) }
+        .Loop | .LoopLazy => r.hope(at + 1, depth + 1).or(r.hope(step.z.to_u64(), depth + 1))
+        .Open | .Close | .Start => r.hope(at + 1, depth + 1)
+        .Ahead => {
+            let after = r.hope(step.y.to_u64(), depth + 1)
+            if step.z == 0 { r.hope(at + 1, depth + 1).and(after) } else { after }
+        }
+        .Behind => r.hope(step.y.to_u64(), depth + 1)
+        .Stop | .StopLine => Hope { low: 1u64 << 10, end: true }
+        .End | .Same | .If => EVERY
+    }
+}
+
+pub fn Regex.new(rule: Rule) -> Regex {
+    let r = Regex {}
+    let at: u64 = 0
+    r.any_of(rule.pattern, mut at, Flags { ascii: rule.ascii, lines: rule.lines, fold: false })
+    assert at == rule.pattern.len()
+    assert r.groups < 8 && r.loops <= 16
+    r.code.push(Step { op: .End })
+    for i in 0..r.code.len() {
+        let here = i.to_i32()
+        match r.code[i].op {
+            .Split => {
+                r.code[i].x += here
+                r.code[i].y += here
+            }
+            .Jump => { r.code[i].x += here }
+            .Loop | .LoopLazy => { r.code[i].z += here }
+            .Ahead | .Behind | .If => { r.code[i].y += here }
+            _ => {}
+        }
+    }
+    r.hopes.push(r.hope(0, 0))
+    for i in 0..r.code.len() {
+        let step = r.code[i]
+        let (a, b) = match step.op {
+            .Split => (step.x.to_u64(), step.y.to_u64())
+            .Loop | .LoopLazy => (i + 1, step.z.to_u64())
+            .Rep | .Lazy => (i + 1, 0u64)
+            _ => { continue }
+        }
+        r.code[i].a = r.hopes.len().to_u32()
+        r.hopes.push(r.hope(a, 0))
+        if b != 0 {
+            r.code[i].b = r.hopes.len().to_u32()
+            r.hopes.push(r.hope(b, 0))
+        }
+    }
+    r
+}
+
+// ---- Characters outside ASCII
+
+@derive(Copy)
+priv struct Letter { code: u32, size: u64 }
+
+priv fn letter(text: [u8], at: u64) -> Letter {
+    let c = text[at].to_u32()
+    if c < 0x80 { return Letter { code: c, size: 1 } }
+    if c < 0xe0 { return Letter { code: (c & 0x1f) << 6 | (text[at + 1].to_u32() & 0x3f), size: 2 } }
+    let two = (text[at + 1].to_u32() & 0x3f) << 6 | (text[at + 2].to_u32() & 0x3f)
+    if c < 0xf0 { return Letter { code: (c & 0xf) << 12 | two, size: 3 } }
+    Letter { code: (c & 7) << 18 | two << 6 | (text[at + 3].to_u32() & 0x3f), size: 4 }
+}
+
+priv fn push_code(mut out: std.bytes.Bytes, code: u32) {
+    if code < 0x80 {
+        out.push_byte(code.to_u8())
+    } else if code < 0x800 {
+        out.push_byte((0xc0 | code >> 6).to_u8())
+        out.push_byte((0x80 | code & 0x3f).to_u8())
+    } else {
+        if code < 0x10000 {
+            out.push_byte((0xe0 | code >> 12).to_u8())
+        } else {
+            out.push_byte((0xf0 | code >> 18).to_u8())
+            out.push_byte((0x80 | code >> 12 & 0x3f).to_u8())
+        }
+        out.push_byte((0x80 | code >> 6 & 0x3f).to_u8())
+        out.push_byte((0x80 | code & 0x3f).to_u8())
+    }
+}
+
+// The place of the character before this one.
+priv fn before_this(text: [u8], at: u64) -> u64 {
+    let i = at - 1
+    while text[i] & 0xc0 == 0x80 { i -= 1 }
+    i
+}
+
+// The number of the row that holds this character, or the number of rows.
+priv fn row_of(rows: [u32], code: u32) -> u64 {
+    let low: u64 = 0
+    let high = rows.len() / 2
+    while low < high {
+        let middle = (low + high) / 2
+        if rows[2 * middle + 1] < code { low = middle + 1 } else { high = middle }
+    }
+    if low < rows.len() / 2 && rows[2 * low] <= code { low } else { rows.len() / 2 }
+}
+
+priv fn in_rows(rows: [u32], code: u32) -> bool { row_of(rows, code) < rows.len() / 2 }
+
+priv fn small(code: u32) -> u32 {
+    if code < 128 { return if code >= 65 && code <= 90 { code + 32 } else { code } }
+    let low: u64 = 0
+    let high = LOWER.len() / 2
+    while low < high {
+        let middle = (low + high) / 2
+        if LOWER[2 * middle] < code { low = middle + 1 } else { high = middle }
+    }
+    if low < LOWER.len() / 2 && LOWER[2 * low] == code { LOWER[2 * low + 1] } else { code }
+}
+
+priv fn Set.has(s: Set, code: u32) -> bool {
+    let hit = s.wide & ALL != 0 || (s.wide & IS_WORD != 0 && in_rows(WORDS, code)) || (s.wide & NO_WORD != 0 && !in_rows(WORDS, code))
+        || (s.wide & IS_SPACE != 0 && in_rows(SPACES, code)) || (s.wide & NO_SPACE != 0 && !in_rows(SPACES, code))
+        || (s.wide & IS_DIGIT != 0 && in_rows(DIGITS, code)) || (s.wide & NO_DIGIT != 0 && !in_rows(DIGITS, code))
+        || (s.wide & LIKE_I != 0 && (code == 0x130 || code == 0x131)) || (s.wide & LIKE_K != 0 && code == 0x212a) || (s.wide & LIKE_S != 0 && code == 0x17f)
+    hit != s.not
+}
+
+// The place behind the character here when it is in the set, or NONE.
+@inline
+priv fn Set.step(s: Set, text: [u8], at: u64) -> u64 {
+    if at >= text.len() { return NONE }
+    let c = text[at]
+    if c < 128 { return if s.ascii(c) { at + 1 } else { NONE } }
+    let next = letter(text, at)
+    if s.has(next.code) { at + next.size } else { NONE }
+}
+
+// ---- Matching
+
+@derive(Copy, Eq)
+pub enum Kind { Try, Fewer, More, Again, Count, Group }
+
+// What to do when the way that was taken does not lead to a match.
+@derive(Copy)
+pub struct Way { kind: Kind, step: u32, count: u32 = 0, at: u64, low: u64 = 0 }
+
+pub struct Machine { ways: Vec<Way> = [], groups: [u64; 16] = [NONE; 16], counts: [u32; 16] = [0; 16] }
+
+@derive(Copy)
+pub struct Hit { from: u64, to: u64 }
+
+pub fn Machine.start_of(m: Machine, group: u64) -> u64 { m.groups[2 * group] }
+
+pub fn Machine.end_of(m: Machine, group: u64) -> u64 { m.groups[2 * group + 1] }
+
+// The last place, from `at` down to `low`, where the pattern can go on.
+priv fn give_back(hope: Hope, text: [u8], from: u64, low: u64) -> u64 {
+    let at = from
+    while !hope.can(text, at) {
+        if at <= low { return NONE }
+        at = before_this(text, at)
+    }
+    at
+}
+
+// The place behind the text of a group when the same text stands here.
+priv fn same(text: [u8], at: u64, from: u64, to: u64, fold: bool) -> u64 {
+    if from == NONE || to == NONE { return NONE }
+    if !fold { return if std.bytes.starts_with(text[at..text.len()], text[from..to]) { at + to - from } else { NONE } }
+    let i = from
+    let here = at
+    while i < to {
+        if here >= text.len() { return NONE }
+        let a = letter(text, i)
+        let b = letter(text, here)
+        if small(a.code) != small(b.code) { return NONE }
+        i += a.size
+        here += b.size
+    }
+    here
+}
+
+// Whether the steps from here to the next End match at this place.
+priv fn Machine.look(mut m: Machine, r: Regex, text: [u8], from: u64, first: u64) -> bool {
+    let at = from
+    let i = first
+    while true {
+        let step = r.code[i]
+        match step.op {
+            .Set => { at = r.sets[step.x.to_u64()].step(text, at) }
+            .Byte => { at = if at < text.len() && text[at].to_i32() == step.x { at + 1 } else { NONE } }
+            .End => { return true }
+            _ => { return m.run(r, text, at, i) != NONE }
+        }
+        if at == NONE { return false }
+        i += 1
+    }
+    false
+}
+
+// The end of the match that begins here, or NONE.
+priv fn Machine.run(mut m: Machine, r: Regex, text: [u8], from: u64, first: u64) -> u64 {
+    let base = m.ways.len()
+    let at = from
+    let i = first
+    while true {
+        let step = r.code[i]
+        let next = i + 1
+        match step.op {
+            .End => {
+                m.ways.truncate(base)
+                return at
+            }
+            .Set => { at = r.sets[step.x.to_u64()].step(text, at) }
+            .Byte => { at = if at < text.len() && text[at].to_i32() == step.x { at + 1 } else { NONE } }
+            .Rep => {
+                let set = r.sets[step.x.to_u64()]
+                let low = if step.least == 0 { at } else { NONE }
+                let count: u32 = 0
+                let end = at
+                while count < step.most {
+                    let behind = set.step(text, end)
+                    if behind == NONE { break }
+                    end = behind
+                    count += 1
+                    if count == step.least { low = end }
+                }
+                if low == NONE { at = NONE } else {
+                    at = give_back(r.hopes[step.a.to_u64()], text, end, low)
+                    if at != NONE && at > low { m.ways.push(Way { kind: .Fewer, step: i.to_u32(), at, low }) }
+                }
+            }
+            .Lazy => {
+                let set = r.sets[step.x.to_u64()]
+                let count: u32 = 0
+                while at != NONE && count < step.least {
+                    at = set.step(text, at)
+                    count += 1
+                }
+                if at != NONE && count < step.most { m.ways.push(Way { kind: .More, step: i.to_u32(), count, at }) }
+            }
+            .Split => {
+                let one = r.hopes[step.a.to_u64()].can(text, at)
+                let two = r.hopes[step.b.to_u64()].can(text, at)
+                if one {
+                    if two { m.ways.push(Way { kind: .Try, step: step.y.to_u32(), at }) }
+                    next = step.x.to_u64()
+                } else if two { next = step.y.to_u64() } else { at = NONE }
+            }
+            .Jump => { next = step.x.to_u64() }
+            .Init => {
+                let loop_at = step.x.to_u64()
+                m.ways.push(Way { kind: .Count, step: step.x.to_u32(), count: m.counts[loop_at], at: 0 })
+                m.counts[loop_at] = 0
+            }
+            .Loop | .LoopLazy => {
+                let count = m.counts[step.x.to_u64()]
+                let body = count < step.most && r.hopes[step.a.to_u64()].can(text, at)
+                let leave = count >= step.least && r.hopes[step.b.to_u64()].can(text, at)
+                if body && (step.op == .Loop || !leave) {
+                    if leave { m.ways.push(Way { kind: .Try, step: step.z.to_u32(), at }) }
+                    if count < step.least || step.most != MANY {
+                        m.ways.push(Way { kind: .Count, step: step.x.to_u32(), count, at: 0 })
+                        m.counts[step.x.to_u64()] = count + 1
+                    }
+                } else if leave {
+                    if body { m.ways.push(Way { kind: .Again, step: i.to_u32(), at }) }
+                    next = step.z.to_u64()
+                } else { at = NONE }
+            }
+            .Open | .Close => {
+                let slot = 2 * step.x.to_u64() + (if step.op == .Close { 1u64 } else { 0 })
+                m.ways.push(Way { kind: .Group, step: slot.to_u32(), at: m.groups[slot] })
+                m.groups[slot] = at
+            }
+            .Ahead => {
+                if m.look(r, text, at, i + 1) == (step.z == 0) { next = step.y.to_u64() } else { at = NONE }
+            }
+            .Behind => {
+                let left = step.least
+                let back = at
+                while left > 0 && back > 0 {
+                    back = before_this(text, back)
+                    left -= 1
+                }
+                if (left == 0 && m.look(r, text, back, i + 1)) == (step.z == 0) { next = step.y.to_u64() } else { at = NONE }
+            }
+            .Same => { at = same(text, at, m.start_of(step.x.to_u64()), m.end_of(step.x.to_u64()), step.y != 0) }
+            .If => { if m.end_of(step.x.to_u64()) == NONE { next = step.y.to_u64() } }
+            .Start => { if at != 0 { at = NONE } }
+            .Stop => { if at != text.len() && !(at + 1 == text.len() && text[at] == '\n') { at = NONE } }
+            .StopLine => { if at != text.len() && text[at] != '\n' { at = NONE } }
+        }
+        if at != NONE {
+            i = next
+            continue
+        }
+        // Back to the last place with another way.
+        while true {
+            let top = m.ways.len()
+            if top == base { return NONE }
+            let way = m.ways[top - 1]
+            match way.kind {
+                .Try => {
+                    m.ways.truncate(top - 1)
+                    at = way.at
+                    i = way.step.to_u64()
+                    break
+                }
+                .Fewer => {
+                    at = give_back(r.hopes[r.code[way.step.to_u64()].a.to_u64()], text, before_this(text, way.at), way.low)
+                    if at == NONE || at <= way.low { m.ways.truncate(top - 1) } else { m.ways[top - 1].at = at }
+                    if at == NONE { continue }
+                    i = way.step.to_u64() + 1
+                    break
+                }
+                .More => {
+                    let step = r.code[way.step.to_u64()]
+                    at = r.sets[step.x.to_u64()].step(text, way.at)
+                    if at == NONE || way.count + 1 == step.most { m.ways.truncate(top - 1) } else {
+                        m.ways[top - 1].at = at
+                        m.ways[top - 1].count = way.count + 1
+                    }
+                    if at == NONE { continue }
+                    i = way.step.to_u64() + 1
+                    break
+                }
+                .Again => {
+                    m.ways.truncate(top - 1)
+                    let slot = r.code[way.step.to_u64()].x.to_u64()
+                    m.ways.push(Way { kind: .Count, step: slot.to_u32(), count: m.counts[slot], at: 0 })
+                    m.counts[slot] += 1
+                    at = way.at
+                    i = way.step.to_u64() + 1
+                    break
+                }
+                .Count => {
+                    m.ways.truncate(top - 1)
+                    m.counts[way.step.to_u64()] = way.count
+                }
+                .Group => {
+                    m.ways.truncate(top - 1)
+                    m.groups[way.step.to_u64()] = way.at
+                }
+            }
+        }
+    }
+    NONE
+}
+
+// As pattern.match(text, at).
+pub fn Machine.match_at(mut m: Machine, r: Regex, text: [u8], at: u64) -> u64 {
+    if !r.hopes[0].can(text, at) { return NONE }
+    for i in 0..2 * r.groups.to_u64() + 2 { m.groups[i] = NONE }
+    m.run(r, text, at, 0)
+}
+
+// As pattern.search(text, at): `from` is NONE when nothing matches.
+pub fn Machine.search(mut m: Machine, r: Regex, text: [u8], from: u64) -> Hit {
+    let hope = r.hopes[0]
+    let at = from
+    while at <= text.len() {
+        if hope.can(text, at) {
+            let to = m.match_at(r, text, at)
+            if to != NONE { return Hit { from: at, to } }
+        }
+        at += 1
+        while at < text.len() && text[at] & 0xc0 == 0x80 { at += 1 }
+    }
+    Hit { from: NONE, to: NONE }
+}
+
+// The group that a value was found with: the last one of those that matched.
+pub fn Machine.last_group(m: Machine, r: Regex) -> u64 {
+    let group = r.groups.to_u64()
+    while m.end_of(group) == NONE { group -= 1 }
+    group
+}

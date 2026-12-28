@@ -1,8 +1,8 @@
 {
   "name": "scuba-filter",
   "displayName": "Scuba Filter",
-  "version": "0.1.1",
-  "description": "Replaces API keys, tokens and private keys in the results of tool calls before Claude reads them",
+  "version": "0.1.3",
+  "description": "Masks recognized keys in Claude Code tool results, failed commands and attached text files",
   "author": {
     "name": "scubamount",
     "url": "https://github.com/scubamount"

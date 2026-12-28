@@ -1,0 +1,297 @@
+// clean() and summary() of scuba_filter.py: the text without keys, and the kind of each key that was replaced.
+namespace filter
+
+pub struct Key { kind: str, starts: str, pattern: str }
+
+// The bits behind those of KEYS.
+priv const URL_BIT: u64 = 61
+priv const ENV_BIT: u64 = 62
+priv const NAMED_BIT: u64 = 63
+
+pub struct Found { count: u64 = 0, kinds: Vec<str> = [] }
+
+priv fn Found.add(mut f: Found, kind: str) {
+    f.count += 1
+    if !f.kinds.contains(kind) { f.kinds.push(kind.clone()) }
+}
+
+pub fn Found.summary(f: Found) -> str {
+    let kinds = f.kinds.clone()
+    kinds.sort()
+    "${f.count} ${if f.count == 1 { "key" } else { "keys" }} (${std.text.join(kinds, ", ")})"
+}
+
+// What clean() works with. A pattern is read when a text needs it for the first time.
+pub struct Filter {
+    // A bit for each entry of KEYS, and the three above: which of them can have this first, second and third letter.
+    first: Vec<u64>
+    second: Vec<u64>
+    third: Vec<u64>
+    keys: Vec<Regex> = []
+    rules: Vec<Regex> = []
+    machine: Machine = Machine {}
+    spots: Vec<Vec<u64>> = []  // for each bit, the places in the text where it can begin
+}
+
+priv fn Filter.head(mut f: Filter, head: [u8], bit: u64, any_case: bool) {
+    f.first[head[0].to_u64()] = f.first[head[0].to_u64()] | 1u64 << bit
+    f.second[head[1].to_u64()] = f.second[head[1].to_u64()] | 1u64 << bit
+    if head.len() > 2 { f.third[head[2].to_u64()] = f.third[head[2].to_u64()] | 1u64 << bit } else {
+        for i in 0u64..256 { f.third[i] = f.third[i] | 1u64 << bit }
+    }
+    if any_case {
+        let capitals: [u8; 3] = [head[0], head[1], head[2]]
+        for i in 0u64..3 { if is_letter(capitals[i]) { capitals[i] = capitals[i] - 32 } }
+        f.head(capitals, bit, false)
+    }
+}
+
+priv fn Filter.heads(mut f: Filter, heads: [u8], bit: u64) {
+    let at: u64 = 0
+    while at < heads.len() {
+        f.head(heads[at..at + 3], bit, true)
+        at += 4
+    }
+}
+
+pub fn Filter.new() -> Filter {
+    let f = Filter { first: Vec.filled(256, 0u64), second: Vec.filled(256, 0u64), third: Vec.filled(256, 0u64) }
+    for i in 0..KEYS.len() {
+        let starts: [u8] = KEYS[i].starts
+        let at: u64 = 0
+        while at < starts.len() {
+            let end = std.bytes.find_byte(starts, at, starts.len(), ' ')
+            f.head(starts[at..end], i, false)
+            at = end + 1
+        }
+        f.keys.push(Regex {})
+    }
+    for _ in 0..RULES.len() { f.rules.push(Regex {}) }
+    for _ in 0..64 { f.spots.push([]) }
+    f.head("://", URL_BIT, false)
+    f.heads(ENV_HEADS, ENV_BIT)
+    f.heads(NAMED_HEADS, NAMED_BIT)
+    f
+}
+
+// Whether one of the starts of this key stands here.
+priv fn starts_here(starts: [u8], text: [u8], at: u64) -> bool {
+    let i: u64 = 0
+    while i < starts.len() {
+        let end = std.bytes.find_byte(starts, i, starts.len(), ' ')
+        if std.bytes.starts_with(text[at..text.len()], starts[i..end]) { return true }
+        i = end + 1
+    }
+    false
+}
+
+// Finds the places where something can begin. For KEYS that means a start, for the others three letters.
+priv fn Filter.scan(mut f: Filter, text: [u8]) {
+    for i in 0u64..64 { f.spots[i].clear() }
+    if text.len() < 2 { return }
+    let first: [u64] = f.first
+    let second: [u64] = f.second
+    let third: [u64] = f.third
+    for at in 0..text.len() - 1 {
+        let bits = first[text[at].to_u64()] & second[text[at + 1].to_u64()]
+        if bits == 0 { continue }
+        bits = bits & third[if at + 2 < text.len() { text[at + 2].to_u64() } else { 0 }]
+        while bits != 0 {
+            let i = bits.trailing_zeros()
+            if i >= URL_BIT || starts_here(KEYS[i].starts, text, at) { f.spots[i].push(at) }
+            bits = std.u64.clear_lowest(bits)
+        }
+    }
+}
+
+priv fn Filter.ready(mut f: Filter, rule: u64) {
+    if f.rules[rule].code.is_empty() { f.rules[rule] = Regex.new(RULES[rule]) }
+}
+
+pub fn Filter.match_at(mut f: Filter, rule: u64, text: [u8], at: u64) -> u64 {
+    f.ready(rule)
+    f.machine.match_at(f.rules[rule], text, at)
+}
+
+pub fn Filter.search(mut f: Filter, rule: u64, text: [u8], from: u64) -> Hit {
+    f.ready(rule)
+    f.machine.search(f.rules[rule], text, from)
+}
+
+priv fn Filter.count(mut f: Filter, rule: u64, text: [u8]) -> u64 {
+    let n: u64 = 0
+    let hit = f.search(rule, text, 0)
+    while hit.from != NONE {
+        n += 1
+        hit = f.search(rule, text, hit.to)
+    }
+    n
+}
+
+// The text without what matches, or nothing when it stays as it is.
+priv fn Filter.without(mut f: Filter, rule: u64, text: [u8]) -> Option<std.bytes.Bytes> {
+    let hit = f.search(rule, text, 0)
+    if hit.from == NONE { return .None }
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let copied: u64 = 0
+    while hit.from != NONE {
+        out.push_bytes(text[copied..hit.from])
+        copied = hit.to
+        hit = f.search(rule, text, copied)
+    }
+    out.push_bytes(text[copied..text.len()])
+    .Some(out)
+}
+
+priv fn has_space(text: [u8]) -> bool {
+    for c in text { if c == ' ' || (c >= 9 && c <= 13) || (c >= 28 && c <= 31) { return true } }
+    false
+}
+
+priv fn Filter.looks_random(mut f: Filter, value: [u8]) -> bool {
+    if f.without(IGNORED, value) is .Some(rest) { f.has_many_pieces(rest) } else { f.has_many_pieces(value) }
+}
+
+priv fn Filter.has_many_pieces(mut f: Filter, value: [u8]) -> bool {
+    if value.len() < 8 || !std.bytes.is_ascii(value) || has_space(value) { return false }
+    let meets = f.count(MEET, value)
+    if meets >= 3 && meets * 8 >= value.len() { return true }
+    let all = f.count(PIECE, value) + meets
+    all >= 5 && all.to_f64() >= 0.4 * value.len().to_f64()
+}
+
+// With any_value the name is proof enough, and only references and examples stay.
+priv fn Filter.is_secret(mut f: Filter, value: [u8], any_value: bool) -> bool {
+    if f.without(REFERENCE, value) is .Some(rest) { return f.match_at(EXAMPLE, rest, 0) == NONE && f.looks_random(rest) }
+    f.match_at(EXAMPLE, value, 0) == NONE && (any_value || f.looks_random(value))
+}
+
+// Whether a key that was found by its shape is only an example, or a name such as sk-ssh-ed25519.
+priv fn Filter.is_example(mut f: Filter, kind: str, key: [u8]) -> bool {
+    if kind == "private key" { return false }
+    let last = key[std.num.max(key.len(), 12) - 12..key.len()]
+    let one = last[0]
+    let two = one
+    let more = false
+    for c in last { if c != one { if two == one { two = c } else if c != two { more = true } } }
+    if !more { return true }
+    let word: [u8] = "example"
+    for at in 0..key.len() {
+        let i: u64 = 0
+        while i < word.len() && at + i < key.len() && key[at + i] | 32 == word[i] { i += 1 }
+        if i == word.len() { return true }
+    }
+    kind == "API key" && !f.looks_random(key) && f.search(MIXED, key, 0).from == NONE
+}
+
+// One pass over a text: what was read is copied, with a placeholder for each key.
+priv struct Pass { out: std.bytes.Bytes, copied: u64 = 0 }
+
+priv fn Pass.replace(mut p: Pass, text: [u8], from: u64, to: u64, kind: str, keep_lines: bool, mut found: Found) {
+    if p.copied == 0 { p.out.reserve(text.len() + 64) }
+    p.out.push_bytes(text[p.copied..from])
+    p.out.push_str("[Scuba Filter: ")
+    p.out.push_str(kind)
+    p.out.push_str(" removed]")
+    if keep_lines { for _ in 0..std.bytes.count_byte(text[from..to], '\n') { p.out.push_byte('\n') } }
+    p.copied = to
+    found.add(kind)
+}
+
+priv fn Filter.by_shape(mut f: Filter, key: u64, spots: Vec<u64>, text: [u8], keep_lines: bool, mut found: Found, mut pass: Pass) {
+    if f.keys[key].code.is_empty() { f.keys[key] = Regex.new(Rule { pattern: KEYS[key].pattern.clone(), ascii: true, lines: false }) }
+    let next: u64 = 0
+    for at in spots {
+        if at < next { continue }
+        let end = f.machine.match_at(f.keys[key], text, at)
+        if end == NONE { continue }
+        next = end
+        if !f.is_example(KEYS[key].kind, text[at..end]) { pass.replace(text, at, end, KEYS[key].kind, keep_lines, mut found) }
+    }
+}
+
+priv fn Filter.in_urls(mut f: Filter, spots: Vec<u64>, text: [u8], keep_lines: bool, mut found: Found, mut pass: Pass) {
+    let next: u64 = 0
+    for at in spots {
+        if at < next { continue }
+        let end = f.match_at(URL, text, at)
+        if end == NONE { continue }
+        next = end
+        let from = f.machine.start_of(2)
+        let to = f.machine.end_of(2)
+        if f.is_secret(text[from..to], true) { pass.replace(text, from, to, "password", keep_lines, mut found) }
+    }
+}
+
+priv fn longer_than(text: [u8], limit: u64) -> bool {
+    if text.len() <= limit { return false }
+    let n: u64 = 0
+    for c in text { if c & 0xc0 != 0x80 { n += 1 } }
+    n > limit
+}
+
+// Whether a name that ends here is the first thing in its line.
+priv fn Filter.is_first(mut f: Filter, text: [u8], end: u64) -> bool {
+    let from = end
+    for _ in 0..120 { if from > 0 { from = before_this(text, from) } }
+    f.search(FIRST, text[0..end], from).from != NONE
+}
+
+// secrets(): what stands behind one of these names.
+priv fn Filter.by_name(mut f: Filter, names: u64, spots: Vec<u64>, forms: [u64], any_value: bool, text: [u8], keep_lines: bool, mut found: Found, mut pass: Pass) {
+    let read: u64 = 0
+    let next: u64 = 0
+    for name in spots {
+        if name < next { continue }
+        let end = f.match_at(names, text, name)
+        if end == NONE { continue }
+        next = end
+        if end < read { continue }
+        let first = f.machine.end_of(1) != NONE && f.is_first(text, name)
+        for form in forms {
+            if form == LINE && !first { continue }
+            let behind = f.match_at(form, text, end)
+            if behind == NONE { continue }
+            let group = f.machine.last_group(f.rules[form])
+            let from = f.machine.start_of(group)
+            let to = f.machine.end_of(group)
+            if (form == WORD || form == BARE) && longer_than(text[from..to], 200) { read = to }
+            if (form == LINE || form == WORD || form == BARE) && f.match_at(CALL, text[from..behind], 0) != NONE { continue }
+            if f.is_secret(text[from..to], any_value) {
+                pass.replace(text, from, to, "secret", keep_lines, mut found)
+                read = to
+                break
+            }
+        }
+    }
+}
+
+// What clean() made of a text. `text` is empty when nothing changed.
+pub struct Cleaned { text: std.bytes.Bytes, changed: bool = false }
+
+pub fn Cleaned.or(c: Cleaned, old: [u8]) -> [u8] { if c.changed { c.text.view_of() } else { old } }
+
+// The text without keys. With keep_lines every other line keeps its number.
+pub fn Filter.clean(mut f: Filter, text: [u8], keep_lines: bool, mut found: Found) -> Cleaned {
+    let now = Cleaned { text: std.bytes.Bytes.new() }
+    f.scan(text)
+    for bit in 0u64..64 {
+        if f.spots[bit].is_empty() { continue }
+        let spots = std.mem.take(mut f.spots[bit])
+        let source = now.or(text)
+        let pass = Pass { out: std.bytes.Bytes.new() }
+        if bit == URL_BIT {
+            f.in_urls(spots, source, keep_lines, mut found, mut pass)
+        } else if bit == ENV_BIT {
+            f.by_name(ENV, spots, [QUOTED, LINE, WORD], true, source, keep_lines, mut found, mut pass)
+        } else if bit == NAMED_BIT {
+            f.by_name(NAMED, spots, [QUOTED, LINE, BARE, TYPED], false, source, keep_lines, mut found, mut pass)
+        } else { f.by_shape(bit, spots, source, keep_lines, mut found, mut pass) }
+        if pass.copied > 0 {
+            pass.out.push_bytes(source[pass.copied..source.len()])
+            now = Cleaned { text: move pass.out, changed: true }
+            if bit < NAMED_BIT { f.scan(now.text) }
+        }
+    }
+    now
+}

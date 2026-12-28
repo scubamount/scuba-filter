@@ -1,0 +1,163 @@
+// The bytes of an event or a file as Python reads them. The result is UTF-8 that may also hold lone surrogates.
+namespace filter
+
+// How many bytes the character here has, or 0 with the length of the broken piece in `bad`. A piece that only lacks its end has bad = 0.
+priv fn whole(src: [u8], at: u64, surrogates: bool, mut bad: u64) -> u64 {
+    let c = src[at]
+    bad = 1
+    if c < 0x80 { return 1 }
+    if c < 0xc2 || c > 0xf4 { return 0 }
+    let size: u64 = if c < 0xe0 { 2 } else if c < 0xf0 { 3 } else { 4 }
+    let low: u8 = if c == 0xe0 { 0xa0 } else if c == 0xf0 { 0x90 } else { 0x80 }
+    let high: u8 = if c == 0xed && !surrogates { 0x9f } else if c == 0xf4 { 0x8f } else { 0xbf }
+    for i in 1..size {
+        if at + i == src.len() {
+            bad = 0
+            return 0
+        }
+        let next = src[at + i]
+        if next < low || next > high {
+            bad = i
+            return 0
+        }
+        low = 0x80
+        high = 0xbf
+    }
+    size
+}
+
+// Whether bytes.decode("utf-8", "surrogatepass") takes this.
+priv fn is_text(src: [u8]) -> bool {
+    if std.bytes.is_valid_utf8(src) { return true }
+    let at: u64 = 0
+    let bad: u64 = 0
+    while at < src.len() {
+        let size = whole(src, at, true, mut bad)
+        if size == 0 { return false }
+        at += size
+    }
+    true
+}
+
+// Adds what bytes.decode("utf-8", "replace") gives. Returns how many bytes it read: a piece without its end waits for more.
+priv fn decode_8(src: [u8], last: bool, mut out: std.bytes.Bytes) -> u64 {
+    if std.bytes.is_valid_utf8(src) {
+        out.push_bytes(src)
+        return src.len()
+    }
+    let copied: u64 = 0
+    let at: u64 = 0
+    let bad: u64 = 0
+    while at < src.len() {
+        let size = whole(src, at, false, mut bad)
+        if size > 0 {
+            at += size
+            continue
+        }
+        if bad == 0 && !last { break }
+        out.push_bytes(src[copied..at])
+        push_code(mut out, 0xfffd)
+        at = if bad == 0 { src.len() } else { at + bad }
+        copied = at
+    }
+    out.push_bytes(src[copied..at])
+    at
+}
+
+priv fn unit(src: [u8], at: u64, big: bool) -> u32 {
+    if big { src[at].to_u32() << 8 | src[at + 1].to_u32() } else { src[at + 1].to_u32() << 8 | src[at].to_u32() }
+}
+
+// UTF-16 with errors="replace", or with errors="surrogatepass". Returns how many bytes it read, or NONE when half a character is left.
+priv fn decode_16(src: [u8], big: bool, last: bool, replace: bool, mut out: std.bytes.Bytes) -> u64 {
+    let at: u64 = 0
+    while at + 2 <= src.len() {
+        let code = unit(src, at, big)
+        if code < 0xd800 || code > 0xdfff {
+            push_code(mut out, code)
+            at += 2
+            continue
+        }
+        if code < 0xdc00 {
+            if at + 4 > src.len() {
+                if !last { return at }
+                if !replace {
+                    if at + 2 < src.len() { return NONE }
+                    push_code(mut out, code)
+                    return src.len()
+                }
+                push_code(mut out, 0xfffd)
+                return src.len()
+            }
+            let low = unit(src, at + 2, big)
+            if low >= 0xdc00 && low <= 0xdfff {
+                push_code(mut out, 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00))
+                at += 4
+                continue
+            }
+        }
+        push_code(mut out, if replace { 0xfffd } else { code })
+        at += 2
+    }
+    if at < src.len() && last {
+        if !replace { return NONE }
+        push_code(mut out, 0xfffd)
+        at = src.len()
+    }
+    at
+}
+
+priv fn decode_32(src: [u8], big: bool, mut out: std.bytes.Bytes) -> bool {
+    if src.len() % 4 != 0 { return false }
+    let at: u64 = 0
+    while at < src.len() {
+        let high = unit(src, if big { at } else { at + 2 }, big)
+        if high > 16 { return false }
+        push_code(mut out, high << 16 | unit(src, if big { at + 2 } else { at }, big))
+        at += 4
+    }
+    true
+}
+
+// json.loads(bytes)
+priv fn read_json(src: [u8]) -> Json fails { Failed } {
+    let bad = Failed { name: "UnicodeDecodeError" }
+    let out = std.bytes.Bytes.new()
+    let n = src.len()
+    let wide = n >= 4 && ((src[0] == 0 && src[1] == 0 && src[2] == 0xfe && src[3] == 0xff) || (src[0] == 0xff && src[1] == 0xfe && src[2] == 0 && src[3] == 0))
+    if wide {
+        if !decode_32(src[4..n], src[0] == 0, mut out) { fail bad }
+        return Json.new(out)?
+    }
+    if n >= 2 && ((src[0] == 0xfe && src[1] == 0xff) || (src[0] == 0xff && src[1] == 0xfe)) {
+        if decode_16(src[2..n], src[0] == 0xfe, true, false, mut out) == NONE { fail bad }
+        return Json.new(out)?
+    }
+    let text = if std.bytes.starts_with(src, b"\xef\xbb\xbf") { src[3..n] } else { src }
+    if text.len() == n && (n >= 4 || n == 2) && (src[0] == 0 || src[1] == 0) {
+        let big = src[0] == 0
+        let double = n >= 4 && (if big { src[1] == 0 } else { src[2] == 0 && src[3] == 0 })
+        if double {
+            if !decode_32(src, big, mut out) { fail bad }
+        } else if decode_16(src, big, true, false, mut out) == NONE { fail bad }
+        return Json.new(out)?
+    }
+    if !is_text(text) { fail bad }
+    Json.new(text)?
+}
+
+priv fn letters(text: [u8]) -> u64 {
+    let n: u64 = 0
+    for c in text { if c & 0xc0 != 0x80 { n += 1 } }
+    n
+}
+
+// Whether a text holds a surrogate, which UTF-8 cannot carry.
+priv fn has_surrogate(text: [u8]) -> bool {
+    let at = std.bytes.find_byte(text, 0, text.len(), 0xed)
+    while at < text.len() {
+        if text[at + 1] >= 0xa0 { return true }
+        at = std.bytes.find_byte(text, at + 1, text.len(), 0xed)
+    }
+    false
+}

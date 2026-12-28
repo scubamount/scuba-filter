@@ -1,29 +1,28 @@
-<a href="https://scubalabs.pages.dev/"><img src="docs/header.png" width="1280" alt="Scuba Filter: Mask matching API keys."></a>
-
+<a href="https://scubalabs.pages.dev/"><img src="docs/header.png" width="1280" alt="Scuba Filter: Mask matching API keys. An orange glass funnel."></a>
 # Scuba Filter
 
-Scuba Filter masks recognized API keys, tokens and private keys in successful Claude Code tool results. Here’s what the model can see when Claude Code reads a `.env` file:
+Scuba Filter masks recognized API keys, tokens and private keys in Claude Code tool results, including failed commands. It also checks text files you attach with `@`, changed-file notices and Monitor task notifications. Here’s what the model sees in place of a key:
 
 ```text
 GITHUB_TOKEN=[Scuba Filter: GitHub token removed]
 ```
 
-**Failed calls can still expose the key.** So can files attached with `@` and live Monitor messages. [Compare what Claude Code sent](#what-claude-reads) with and without the plugin.
+The file itself stays unchanged. The plugin and the command-line filter use the same rules. Neither needs a model or a network connection to check text.
 
-The Claude Code plugin and the command-line filter use just two Python files. Neither needs a model, a network connection or another package.
+**Check that the plugin’s [mod](https://code.claude.com/docs/en/plugins/mods/overview) is active.** It handles attachments, failed calls and notifications. Some managed sessions skip attachment hooks. [See what we tested](#what-claude-reads) and the [limits](#limits).
 
 ## Quick start
 
 ### Claude Code
 
-You need Claude Code 2.1.295 or newer, and Python 3.9 or newer under the name `python3`.
+Use Claude Code with mod support (tested on 2.1.348), `sh` and Python 3.9+ as `python3`. On Windows you need Git Bash with `sh` on PATH. On macOS and Linux, if [Blood 0.0.23](https://github.com/anomalyco/blood) and Clang are on PATH, the first session builds the faster hook locally. Otherwise the plugin uses Python. It downloads no compiler.
 
 ```bash
 claude plugin marketplace add scubamount/scuba-filter
 claude plugin install scuba-filter@scuba-filter
 ```
 
-Try it with a made-up key:
+Start a new session after installing. Try it with a made-up key:
 
 ```bash
 echo "GITHUB_TOKEN=ghp_$(openssl rand -hex 18)" > try.env
@@ -59,13 +58,31 @@ GITHUB_TOKEN=[Scuba Filter: GitHub token removed]
 scuba-filter: removed 1 key (GitHub token)
 ```
 
-The last line goes to standard error. To count what the filter would remove from your own repository, run `git ls-files -z | xargs -0 cat | python3 scuba_filter.py > /dev/null` there, with the path of the script.
+The last line goes to standard error. To count what the filter would remove from tracked files in your working tree, run `git grep --no-color -ah '' -- . | python3 scuba_filter.py > /dev/null` at the repository root, with the path of the script.
+
+## Changes in 0.1.3
+
+- With the mod active, Claude Code now gets placeholders in attached text files, changed-file notices, failed commands and Monitor notifications. Restart after updating. Old transcripts do not change.
+- The repository command above now counts files separately even when they lack a final newline or a file is named `-`.
+- Check the command-line version with `python3 scuba_filter.py --version`.
 
 ## What Claude reads
 
-Claude Code lets a plugin replace the result of every tool call that succeeds. A plugin can not change the output of a call that fails, or text that comes in without a tool result.
+We ran Claude Code 2.1.348 on macOS against a local server that stood in for the model. We looked for one made-up GitHub token in every request and saved conversation. Without the plugin, the token went through in all 13 tests. Version 0.1.1 hid it in 9. The 0.1.2 test build hid it in 12 but missed Monitor. This checkout (0.1.3) hid it in all 13 with the module active. The ordinary text still arrived. This tests one token and one client, not every way a secret can escape.
 
-This table comes from the real Claude Code 2.1.348 on macOS, and 2.1.346, 2.1.347 and 2.1.358 gave the same. A small server on the same computer stood in for the model and kept what Claude Code sent. "Key" means that the key was in there and in the transcript.
+The focused check covers five cases:
+
+- Reading a text file with `Read`.
+- Attaching the same file with `@`.
+- Receiving a notice about changes to a file after an edit.
+- Running a Bash command that printed the key to both standard output and standard error, then exited with code 3. The model still saw the failure, exit code and ordinary text from both streams.
+- Receiving a Monitor update. The model got the ordinary lines and a placeholder. The saved queue entries contained the placeholder too.
+
+Run `python3 tests/live.py --redaction` from this checkout to check those cases with your installed `claude`. It needs no account and does not turn off attachments.
+
+### Original results with Scuba Filter 0.1.1
+
+These are the [original measurements](https://github.com/scubamount/scuba-filter/blob/dffe4507ece5aa6cf20982aab14525e5879b3344/README.md#what-claude-reads). Claude Code 2.1.348 on macOS gave the same results as 2.1.346, 2.1.347 and 2.1.358. “Key” means that the key reached both the local server and the transcript.
 
 | What Claude reads | Without Scuba Filter | With Scuba Filter | With attachments off too |
 |---|---|---|---|
@@ -85,7 +102,7 @@ This table comes from the real Claude Code 2.1.348 on macOS, and 2.1.346, 2.1.34
 
 For the last column, set `CLAUDE_CODE_DISABLE_ATTACHMENTS=1` in your shell or in your user settings. It also [turns off](https://code.claude.com/docs/en/agent-sdk/modifying-system-prompts#turn-off-the-context-your-agent-replaces) the list of skills and the reminders about the task list.
 
-`python3 tests/live.py` makes this table with your own Claude Code in less than a minute. It needs no account. The [documentation](https://code.claude.com/docs/en/hooks#posttooluse) names one exception: in a Cowork cloud session some tools keep their result, such as `AskUserQuestion`.
+`python3 tests/live.py` runs the wider comparison with the plugin in your checkout. The [documentation](https://code.claude.com/docs/en/hooks#posttooluse) names one exception: in a Cowork cloud session some tools keep their result, such as `AskUserQuestion`.
 
 ## What it removes
 
@@ -135,24 +152,24 @@ A missed key in the first nine rows looks like words to the filter, or a part of
 
 ## How it works
 
-Claude Code starts `hook.py` before and after each tool call.
+Claude Code starts the [Blood hook](blood/README.md) before and after each tool call, or `hook.py` if no executable is available.
 
-- **Before a call** it looks for a placeholder in the input of every tool that can write or run something, MCP tools included. It stops such a call, because the placeholder could end up in place of your real key. It never approves a call. When Python is missing or the filter fails, Claude Code stops the call too.
+- **Before a call** it looks for a placeholder in the input of every tool that can write or run something, MCP tools included. It stops such a call, because the placeholder could end up in place of your real key. It never approves a call. If the filter fails to start or check the input, Claude Code stops the call too.
 - **Before a Read** it also looks into the file. Claude Code counts a long text with its model before a plugin can change it. So when a text of more than 10,000 bytes has a key in it, the filter names the parts that Claude should read instead. No part begins or ends inside a key. For a long notebook or a very long line it points to a command such as `jq`.
-- **After a call** it cleans every text in the result and hands it back in the same form. When it finds nothing, it says nothing.
-- **After a failed call** it tells you and Claude which kind of key came through.
+- **After a successful call** it cleans the text in the result and hands it back in the same form.
+- **After a failed call** it reports the kinds of keys it detected. The warning alone cannot change the error text.
 
-One run takes about 30 ms on an Apple M4 Pro, most of it the start of Python. So a tool call takes about 60 ms longer. For 1 MB of text one run takes 0.1 seconds.
+The [hooks module](hooks/register.js) passes attached files and changed-file notices to the filter on standard input at `prompt.attachment`. At `session.append` it checks failed results without losing the error flag or tool ID. It checks task notifications twice: when Claude Code records them in the queue and when it delivers them to the model. A normal command hook cannot replace these messages.
 
 All rules are in `scuba_filter.py`. To add a kind of key, add a line to `KEYS` and a format to `tests/count.py`.
 
 ## Limits
 
-- **A failed call.** The key reaches Claude and the transcript. The plugin tells you, so that you can replace the key.
-- **Text that no tool returned.** The filter does not see what you type or paste, and the output of your own `!` commands. The last four lines of the first table show more cases, and how to close two of them.
+- **Hooks that do not run.** Without the module, failed calls, attached files, changed-file notices and Monitor notifications can expose keys. Claude Code’s [built-in guard](https://code.claude.com/docs/en/plugins/mods/admin#hooks-the-guard-passes-over) can skip attachment hooks in managed sessions. Check the plugin details in `/plugin` before relying on it.
+- **Other text.** The filter doesn’t cover what you type or paste, your `!` commands or raw Monitor output files. A key in a filename can reach Claude in the opening Git status before a tool runs. A terminal or SDK stream can show text before the session hook changes it.
 - **A web page.** Claude Code gives the page to a second model before a plugin sees it. The filter cleans the answer of that model.
 - **Keys it can not know.** A key that is cut in two, encoded, in a picture, or of an unknown kind without a telling name gets through. Behind such a name, a value can stay when it has a space or fewer than 8 characters, when it looks like words, or when it has a sign such as `(` or `,` and stands in the middle of a line without quotes. An agent that wants the key can print it backwards.
-- **A filter that fails.** When it fails or runs out of time after a call, Claude reads the result as it is, with a note.
+- **Filter errors.** If the filter fails or its output is truncated, the module substitutes a warning for the text it could not check. If Claude Code skips the hook itself, the original text can still get through. A failed command hook after a successful tool call leaves the result unchanged, with a note.
 - **Copies on your disk.** Claude Code saves a command output of more than about 30,000 characters in a file below `~/.claude/projects`. That file keeps the key. The documentation of Claude Code says that telemetry gets the original text too.
 - **A second plugin that changes the same result.** Claude Code uses the answer that comes last. When that is the other plugin, Claude reads the key.
 - **False alarms.** An ID behind a name such as `idempotency_key` or `DeclarationKey` goes too, and so does a path or a word behind `TOKEN=`.
@@ -165,10 +182,12 @@ The best key is one the agent never sees. Keep keys out of its folder. A [deny r
 python3 -m unittest discover tests
 ```
 
-GitHub runs them on Linux, macOS and Windows with Python 3.9 and 3.15.
+GitHub runs the Python tests on Linux, macOS and Windows with Python 3.9 and 3.15. Run `claude plugin test .` for module error handling and `python3 tests/live.py --redaction` for the end-to-end check.
 
 ## Licence
 
 [Apache-2.0](LICENSE). Scuba Filter is not affiliated with Anthropic or any other company named here. The names only say what it works with.
 
 Part of [Scuba Labs](https://scubalabs.pages.dev/).
+
+The code is open under the Apache License 2.0. The Scuba Labs name, signs, pictures, films and design are not part of that license.

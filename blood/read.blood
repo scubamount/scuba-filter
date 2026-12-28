@@ -1,0 +1,455 @@
+// before_read() of hook.py: stops the Read of a long text with a key in it, and names the parts to read instead.
+namespace filter
+
+pub extern service Users {
+    fn home(@ptr name: [u8], @ptr mut out: [u8], room: u64) -> i32 = "filter_home"
+}
+
+priv const MOST: u64 = 10_000_000  // no search for keys in a longer text
+priv const AROUND: i64 = 300       // lines before and after a part, to see a key that lies across its edge
+priv const FAR: i64 = 1i64 << 60   // stands for every whole number beyond it
+
+// An offset or a limit as the event has it: Python takes 5, 5.0 and true.
+@derive(Copy)
+priv struct Number { whole: i64 = 0, real: f64 = 0.0, is_real: bool = false, huge: bool = false }
+
+priv fn type_error() -> Failed { Failed { name: "TypeError" } }
+
+priv fn number_of(j: Json, node: u64) -> Number fails { Failed } {
+    match j.form(node) {
+        .False => Number {}
+        .True => Number { whole: 1 }
+        .Real => Number { real: j.real(node), is_real: true }
+        .Int => {
+            let real = j.real(node)
+            let whole = if real >= FAR.to_f64() { FAR } else if real <= -FAR.to_f64() { -FAR } else {
+                std.num.parse_i64(std.text.from_utf8_lossy(j.bytes(node))) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+            }
+            Number { whole, huge: std.f64.is_infinite(real) }
+        }
+        _ => { fail type_error() }
+    }
+}
+
+priv fn Number.plus(a: Number, b: Number) -> Number fails { Failed } {
+    if !a.is_real && !b.is_real { return Number { whole: a.whole + b.whole, huge: a.huge || b.huge } }
+    if a.huge || b.huge { fail Failed { name: "OverflowError" } }
+    Number { real: a.as_real() + b.as_real(), is_real: true }
+}
+
+priv fn Number.as_real(n: Number) -> f64 { if n.is_real { n.real } else { n.whole.to_f64() } }
+
+// Whether a count of lines has come to this number.
+priv fn Number.reached(n: Number, lines: i64) -> bool { if n.is_real { lines.to_f64() >= n.real } else { lines >= n.whole } }
+
+// A list of lines: `at` has the start of each one and the end of the last one.
+pub struct Lines { text: std.bytes.Bytes, at: Vec<u64> = [0] }
+
+priv fn Lines.count(l: Lines) -> i64 { l.at.len().to_i64() - 1 }
+
+// lines[from:to]: a place below zero counts from the end, and one that is too far is the end.
+priv fn Lines.slice(l: Lines, from: i64, to: i64) -> [u8] {
+    let n = l.count()
+    let a = std.num.clamp(if from < 0 { from + n } else { from }, 0, n)
+    let b = std.num.clamp(if to < 0 { to + n } else { to }, a, n)
+    l.text.view_range(l.at[a.to_u64()], l.at[b.to_u64()])
+}
+
+priv fn os_error(e: std.os.Errno) -> Failed {
+    let name = if e.code == std.os.EACCES || e.code == std.os.EPERM { "PermissionError" } else if e.code == std.os.ENOENT { "FileNotFoundError" } else { "OSError" }
+    Failed { name }
+}
+
+priv fn open(path: [u8]) -> std.os.Fd needs { std.os.Libc } fails { Failed } {
+    std.os.open_bytes(path, std.os.O_RDONLY | std.os.O_CLOEXEC, 0) catch { e => { fail os_error(e) } }
+}
+
+priv fn more(fd: std.os.Fd, mut raw: std.bytes.Bytes) -> u64 needs { std.os.Libc } fails { Failed } {
+    raw.read_from_fd(fd, 65536) catch { e => { fail os_error(e) } }
+}
+
+// The lines that Read would show, with AROUND more on both sides. Nothing when they are too long.
+priv fn read_lines(path: [u8], first: Option<Number>, count: Option<Number>, mut begin: Number) -> Option<Lines> needs { std.os.Libc } fails { Failed } {
+    let fd = open(path)?
+    defer std.os.close_quiet(move fd)
+    let .Some(offset) = first else { fail type_error() }
+    begin = offset.plus(Number { whole: -1 })?
+    let start = begin.plus(Number { whole: -AROUND })?
+    if !(if start.is_real { start.real > 0.0 } else { start.whole > 0 }) { start = Number {} }
+    let stop = Number { whole: FAR * 2 }
+    let .Some(limit) = count else { fail type_error() }
+    if limit.is_real || limit.whole != 0 { stop = begin.plus(limit)?.plus(Number { whole: AROUND })? }
+    begin = if begin.is_real || start.is_real { Number { is_real: true } } else { Number { whole: begin.whole - start.whole } }
+
+    let lines = Lines { text: std.bytes.Bytes.new() }
+    let raw = std.bytes.Bytes.new()
+    let read: i64 = 0   // lines
+    let seen: u64 = 0   // bytes of lines.text without a line that is still open
+    let known = false   // whether the first two bytes were looked at
+    let wide = false
+    let big = false
+    while !stop.reached(read) {
+        let last = more(fd, mut raw)? == 0
+        if !known {
+            if raw.len() < 2 && !last { continue }
+            known = true
+            wide = raw.len() >= 2 && ((raw.byte(0) == 0xff && raw.byte(1) == 0xfe) || (raw.byte(0) == 0xfe && raw.byte(1) == 0xff))
+            if wide {
+                big = raw.byte(0) == 0xfe
+                raw.consume(2)
+            }
+        }
+        let used = if wide { decode_16(raw, big, last, true, mut lines.text) } else { decode_8(raw, last, mut lines.text) }
+        raw.consume(used)
+        while seen < lines.text.len() {
+            let end = std.bytes.find_byte(lines.text, seen, lines.text.len(), '\n')
+            let whole_line = end < lines.text.len()
+            if !start.reached(read) {
+                // Not wanted. Drop what was read.
+                seen = if whole_line { end + 1 } else { end }
+                if whole_line { read += 1 }
+                if !whole_line || start.reached(read) || stop.reached(read) {
+                    lines.text.consume(seen)
+                    seen = 0
+                    if stop.reached(read) { return .Some(Lines { text: std.bytes.Bytes.new() }) }
+                }
+                continue
+            }
+            if !whole_line {
+                if end > MOST { return .None }
+                if last { lines.at.push(end) }
+                break
+            }
+            seen = end + 1
+            read += 1
+            lines.at.push(seen)
+            if seen > MOST { return .None }
+            if stop.reached(read) { break }
+        }
+        if last { break }
+    }
+    .Some(lines)
+}
+
+// True when a key, or its name and its value, lie on both sides of this edge. A filter that sees one side would not know it.
+priv fn Filter.cuts(mut f: Filter, lines: Lines, edge: i64) -> bool {
+    let left = lines.slice(std.num.max(0, edge - AROUND), edge)
+    let right = lines.slice(edge, edge + AROUND)
+    if left.is_empty() || right.is_empty() { return false }
+    let found = Found {}
+    let both = std.bytes.Bytes.with_capacity(left.len() + right.len())
+    both.push_bytes(left)
+    both.push_bytes(right)
+    let clean_left = f.clean(left, false, mut found)
+    let clean_right = f.clean(right, false, mut found)
+    let clean_both = f.clean(both, false, mut found)
+    if found.count == 0 { return false }
+    let a: [u8] = clean_left.or(left)
+    let b: [u8] = clean_right.or(right)
+    let c: [u8] = clean_both.or(both)
+    c.len() != a.len() + b.len() || !std.bytes.eq(c[0..a.len()], a) || !std.bytes.eq(c[a.len()..c.len()], b)
+}
+
+@derive(Copy)
+priv struct Part { from: i64, to: i64, fits: bool }
+
+// Divides the lines into at most ten parts: short ones, and long ones without a key. The last value says whether that worked for the part.
+priv fn Filter.parts(mut f: Filter, lines: Lines, from: i64, end: i64, short: u64) -> Vec<Part> fails { Failed } {
+    let found = Found {}
+    let held: Vec<bool> = []  // lines with a key
+    let whole = f.clean(lines.text, true, mut found)
+    if whole.changed {
+        let cleaned: [u8] = whole.text
+        let at: u64 = 0
+        for i in 0..lines.at.len() - 1 {
+            let stop = std.bytes.find_byte(cleaned, at, cleaned.len(), '\n')
+            let line = lines.text.view_range(lines.at[i], lines.at[i + 1])
+            if line[line.len() - 1] == '\n' { line = line[0..line.len() - 1] }
+            held.push(!std.bytes.eq(line, cleaned[at..stop]))
+            at = stop + 1
+        }
+    } else { for _ in 0..lines.at.len() - 1 { held.push(false) } }
+    let n = lines.count()
+    let begin = from
+    while f.cuts(lines, begin) { begin -= 1 }
+    let parts: Vec<Part> = []
+    while begin < end && parts.len() < 10 {
+        let stop = begin
+        let size: u64 = 0
+        let key = false
+        while stop < end {
+            let place = if stop < 0 { stop + n } else { stop }
+            if place < 0 || place >= n { fail Failed { name: "IndexError" } }
+            size += lines.slice(stop, stop + 1).len()
+            key = key || held[place.to_u64()]
+            if key && size > short { break }
+            stop += 1
+        }
+        let edge = stop
+        while edge > begin && f.cuts(lines, edge) { edge -= 1 }
+        if edge <= begin {
+            edge = stop + 1
+            while edge <= n && f.cuts(lines, edge) { edge += 1 }
+            if edge > n { fail Failed { name: "StopIteration" } }
+        }
+        let clear = true
+        let a = std.num.clamp(if begin < 0 { begin + n } else { begin }, 0, n)
+        let b = std.num.clamp(if edge < 0 { edge + n } else { edge }, a, n)
+        for i in a..b { if held[i.to_u64()] { clear = false } }
+        parts.push(Part { from: begin, to: edge, fits: lines.slice(begin, edge).len() <= short || clear })
+        begin = edge
+    }
+    parts
+}
+
+// What Read makes of a cell: a text, or the value itself when it is no text.
+priv enum Piece { Text { text: std.bytes.Bytes }, Value { node: u64 } }
+
+// The elements of a list, or the error that Python has for them when they must be dicts.
+priv fn dicts(j: Json, node: u64) -> Vec<u64> fails { Failed } {
+    let form = j.form(node)
+    if form != .List {
+        if form != .Dict && form != .Text { fail type_error() }
+        if j.truth(node) { fail Failed { name: "AttributeError" } }
+        return []
+    }
+    let all: Vec<u64> = []
+    let at = node + 1
+    while at < j.nodes[node].next {
+        all.push(at)
+        at = j.nodes[at].next
+    }
+    all
+}
+
+priv fn piece(j: Json, value: Option<u64>) -> Piece fails { Failed } {
+    let text = std.bytes.Bytes.new()
+    let .Some(node) = value else { return Piece.Text { text } }
+    if j.form(node) == .List {
+        let at = node + 1
+        while at < j.nodes[node].next {
+            if j.form(at) != .Text { fail Failed { name: "AttributeError" } }
+            let line = j.bytes(at)
+            text.push_bytes(line)
+            if line.is_empty() || line[line.len() - 1] != '\n' { text.push_byte('\n') }
+            at = j.nodes[at].next
+        }
+        return Piece.Text { text }
+    }
+    if !j.truth(node) { return Piece.Text { text } }
+    if j.form(node) == .Text {
+        text.push_bytes(j.bytes(node))
+        return Piece.Text { text }
+    }
+    Piece.Value { node }
+}
+
+priv fn push_piece(j: Json, mut out: std.bytes.Bytes, p: Piece) {
+    match p {
+        .Text { text } => push_text(mut out, text, false)
+        .Value { node } => j.push(mut out, node, false)
+    }
+}
+
+priv const RULE: str = "----------------------------------------------------------------------------------------------------"  // Read adds about 100 characters
+
+// The kinds of the keys in the cells of a notebook that Read has to count: no forms for a browser, and no outputs of more than
+// 10,000 characters.
+priv fn Filter.in_cells(mut f: Filter, path: [u8], short: u64) -> Found needs { std.os.Libc } fails { Failed } {
+    let raw = std.bytes.Bytes.new()
+    {
+        let fd = open(path)?
+        defer std.os.close_quiet(move fd)
+        while more(fd, mut raw)? != 0 {}
+    }
+    let source = std.bytes.Bytes.new()
+    decode_8(raw, true, mut source)
+    if std.bytes.starts_with(source, b"\xef\xbb\xbf") { fail Failed { name: "JSONDecodeError" } }
+    let j = Json.new(source)?
+    let pieces: Vec<Piece> = []
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for cell in dicts(j, j.item(0, "cells")?)? {
+        if j.form(cell) != .Dict { fail Failed { name: "AttributeError" } }
+        let outputs: Vec<Piece> = []
+        for output in (if j.get(cell, "outputs") is .Some(list) { dicts(j, list)? } else { [] }) {
+            if j.form(output) != .Dict { fail Failed { name: "AttributeError" } }
+            let data = j.get(output, "data")
+            if data is .Some(node) { if j.form(node) != .Dict { fail Failed { name: "AttributeError" } } }
+            for name in ["text", "evalue", "traceback"] { outputs.push(piece(j, j.get(output, name))?) }
+            for name in ["text/plain", "image/png", "image/jpeg"] {
+                outputs.push(piece(j, if data is .Some(node) { j.get(node, name) } else { .None })?)
+            }
+        }
+        let source_piece = piece(j, .Some(j.item(cell, "source")?))?
+        let size: u64 = 0
+        for output in outputs {
+            size += match output {
+                .Text { text } => letters(text)
+                .Value { node } => { if j.form(node) != .Dict { fail type_error() }; j.size(node) }
+            }
+        }
+        if size >= 12_000 { outputs.clear() }
+        out.push_str(if out.len() > 1 { ", [" } else { "[" })
+        push_piece(j, mut out, source_piece)
+        out.push_str(", [")
+        for i in 0..outputs.len() {
+            if i > 0 { out.push_str(", ") }
+            push_piece(j, mut out, outputs[i])
+        }
+        out.push_str("], \"$RULE\"]")
+        pieces.push(move source_piece)
+        for output in move outputs { pieces.push(move output) }
+    }
+    out.push_byte(']')
+    if has_surrogate(out) { fail Failed { name: "UnicodeEncodeError" } }
+    let found = Found {}
+    if out.len() <= short { return found }
+    for p in pieces {
+        match p {
+            .Text { text } => { let _ = f.clean(text, false, mut found) }
+            .Value { node } => f.walk(mut j, node, 5, mut found)?
+        }
+    }
+    found
+}
+
+// os.path.expanduser and os.fsencode: nothing when no file can have this name.
+priv fn expanded(path: [u8]) -> Option<std.bytes.Bytes> needs { std.sys.Env, Users } fails { Failed } {
+    let out = std.bytes.Bytes.new()
+    if path.is_empty() || path[0] != '~' { return if push_path(mut out, path) { .Some(out) } else { .None } }
+    let slash = std.bytes.find_byte(path, 0, path.len(), '/')
+    let env = if slash == 1 { std.os.env_bytes("HOME") } else { Option<std.bytes.Bytes>.None }
+    if env is .Some(home) { out.push_bytes(home) } else {
+        let name = std.bytes.Bytes.new()
+        if !push_path(mut name, path[1..slash]) { fail Failed { name: "UnicodeEncodeError" } }
+        if std.bytes.find_byte(name, 0, name.len(), 0) < name.len() { fail Failed { name: "ValueError" } }
+        name.push_byte(0)
+        let home = std.bytes.Bytes.zeroed(4096)
+        let size = Users.home(name, mut home.slice_mut(0, 4096), 4096)
+        if size < 0 { return if push_path(mut out, path) { .Some(out) } else { .None } }
+        out.push_bytes(home.view_range(0, size.to_u64()))
+    }
+    while out.len() > 0 && out.byte(out.len() - 1) == '/' { out.truncate(out.len() - 1) }
+    if !push_path(mut out, path[slash..path.len()]) { return .None }
+    if out.is_empty() { out.push_byte('/') }
+    .Some(out)
+}
+
+// Adds the bytes that this text has as the name of a file. A byte that is no UTF-8 stands in it as a surrogate.
+priv fn push_path(mut out: std.bytes.Bytes, path: [u8]) -> bool {
+    let at: u64 = 0
+    while at < path.len() {
+        let char = letter(path, at)
+        if char.code >= 0xd800 && char.code < 0xe000 {
+            if char.code < 0xdc80 || char.code > 0xdcff { return false }
+            out.push_byte((char.code - 0xdc00).to_u8())
+        } else { out.push_bytes(path[at..at + char.size]) }
+        at += char.size
+    }
+    true
+}
+
+priv fn ends_with(path: [u8], end: str) -> bool {
+    if path.len() < end.len() { return false }
+    let tail: [u8] = end
+    let from = path.len() - end.len()
+    for i in 0..tail.len() {
+        let c = path[from + i]
+        if (if c >= 'A' && c <= 'Z' { c + 32 } else { c }) != tail[i] { return false }
+    }
+    true
+}
+
+// A longer text with a key in it cannot be read in one piece.
+priv fn Filter.short(mut f: Filter) -> u64 needs { std.sys.Env } {
+    let .Some(raw) = std.os.env_bytes("CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS") else { return 10_000 }
+    let setting = std.text.from_utf8_lossy(raw)
+    if f.match_at(TOKENS, setting, 0) == NONE { return 10_000 }
+    let digits: [u8] = setting
+    let at = f.machine.start_of(1)
+    let tokens: u64 = 0
+    while at < f.machine.end_of(1) {
+        let char = letter(digits, at)
+        // Each row of digits has whole tens and begins with a zero.
+        tokens = tokens * 10 + (if char.code < 128 { char.code - 48 } else { (char.code - DIGITS[2 * row_of(DIGITS, char.code)]) % 10 }).to_u64()
+        at += char.size
+    }
+    std.num.min(10_000, tokens * 2 / 5)
+}
+
+pub fn Filter.before_read(mut f: Filter, j: Json) -> Option<str> needs { std.sys.Env, std.os.Libc, Users } fails { Failed } {
+    let folder = j.item(0, "cwd")?
+    let input = j.item(0, "tool_input")?
+    let name = j.item(input, "file_path")?
+    if j.form(name) != .Text { fail type_error() }
+    let file = expanded(j.bytes(name))?
+    if j.form(folder) != .Text { fail type_error() }
+    let .Some(tail) = file else { return .None }
+    let path = std.bytes.Bytes.new()
+    if tail.is_empty() || tail.byte(0) != '/' {
+        if !push_path(mut path, j.bytes(folder)) { return .None }
+        if !path.is_empty() && path.byte(path.len() - 1) != '/' { path.push_byte('/') }
+    }
+    path.push_bytes(tail)
+    for end in PICTURES { if ends_with(path, end) { return .None } }
+    if std.bytes.find_byte(path, 0, path.len(), 0) < path.len() { return .None }
+    let state = std.os.stat_bytes(path) catch { std.os.Errno { .. } => return .None }
+    if std.sys.stat_mode(state) & 0xf000 != 0x8000 { return .None }
+
+    let short = f.short()
+    let kinds = Found {}
+    let found: Vec<Part> = []
+    let notebook = ends_with(path, ".ipynb")
+    let first: i64 = 1
+    let begin: i64 = 0
+    let end: i64 = 0
+    if notebook { kinds = f.in_cells(path, short)? } else {
+        let offset = Option.Some(Number { whole: 1 })
+        if j.get(input, "offset") is .Some(node) { if j.truth(node) { offset = try_number(j, node) } }
+        let limit = Option.Some(Number {})
+        if j.get(input, "limit") is .Some(node) { if j.truth(node) { limit = try_number(j, node) } }
+        let place = Number {}
+        let .Some(lines) = read_lines(path, offset, limit, mut place)? else {
+            return .Some("The text is too long to look for keys in it. Read a smaller part, or print pieces with a command such as jq, grep or sed.")
+        }
+        let count = limit.unwrap_or(Number {})
+        end = lines.count()
+        if count.is_real || count.whole != 0 {
+            let to = place.plus(count)?
+            if (if to.is_real { to.real < end.to_f64() } else { to.whole < end }) {
+                if to.is_real { fail type_error() }
+                end = to.whole
+            }
+        }
+        if place.is_real { fail type_error() }
+        first = offset.unwrap_or(Number {}).whole
+        begin = place.whole
+        let shown = lines.slice(begin, end)
+        if shown.len() > short { let _ = f.clean(shown, false, mut kinds) }
+        if kinds.count > 0 || f.cuts(lines, begin) || f.cuts(lines, end) { found = f.parts(lines, begin, end, short)? }
+    }
+    if kinds.count == 0 && found.is_empty() { return .None }
+
+    let reason = if kinds.count > 0 { "The text has ${kinds.summary()} in it and is too long to be cleaned in one piece." } else {
+        "The part begins or ends inside a key, so Scuba Filter would not know the key."
+    }
+    let shown = ""
+    let all = true
+    for part in found {
+        if part.fits {
+            if !shown.is_empty() { shown.push("; ") }
+            shown.push("offset ${first + part.from - begin}, limit ${part.to - part.from}")
+        } else { all = false }
+    }
+    if !shown.is_empty() { reason.push(" Read these parts instead: $shown.") }
+    if !notebook && found.is_empty() { fail Failed { name: "IndexError" } }
+    if notebook || found[found.len() - 1].to < end || !all {
+        let start = if shown.is_empty() { "A" } else { "For the rest, a" }
+        reason.push(" $start command such as jq, grep or sed can print pieces of this file, and Scuba Filter removes the keys from what it prints.")
+    }
+    .Some(reason)
+}
+
+// Nothing for a value that is no number: Python only finds that out when the file is open.
+priv fn try_number(j: Json, node: u64) -> Option<Number> { try { .Some(number_of(j, node)?) } catch { Failed { .. } => .None } }

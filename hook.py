@@ -157,13 +157,12 @@ def after(event):
 
 
 def after_failure(event):
-    """Claude Code has no field that changes the output of a failed call, so say what happened."""
+    """This hook sees the raw error before the session hook can mask it."""
     found = []
     walk(event.get("error"), found)
     if found:
-        return {"additionalContext": (f"This failed call printed {summary(found)}. Claude Code lets no hook change the output of a failed call, "
-                                      "so Scuba Filter removed nothing. What was printed is now in this conversation and in its transcript. "
-                                      "It should be revoked and replaced.")}
+        return {"additionalContext": (f"Scuba Filter detected {summary(found)} in the failed call. "
+                                      "If the key was exposed outside this session or the redaction module was inactive, revoke and replace it.")}
 
 
 if __name__ == "__main__":

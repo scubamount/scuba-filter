@@ -21,8 +21,9 @@ def hook(event, **env):
     """Runs the hook as Claude Code does: the command from hooks.json, the event on standard input."""
     [group] = HOOKS.get(event["hook_event_name"], HOOKS["PostToolUse"])
     [handler] = group["hooks"]
-    args = [arg.replace("${CLAUDE_PLUGIN_ROOT}", str(ROOT)) for arg in handler["args"]]
-    done = subprocess.run([sys.executable, *args], input=json.dumps(event).encode(), capture_output=True, env={**os.environ, **env})
+    shell = "bash" if os.name == "nt" else "sh"
+    done = subprocess.run([shell, "-c", handler["command"]], input=json.dumps(event).encode(), capture_output=True,
+                          env={**os.environ, "CLAUDE_PLUGIN_ROOT": str(ROOT), **env})
     return done.returncode, done.stdout.decode(), done.stderr.decode()
 
 
@@ -138,6 +139,48 @@ class Rules(unittest.TestCase):
         done = subprocess.run([sys.executable, str(ROOT / "scuba_filter.py")], input=b"\xff\r\n" + key + b"\r\n\x00\xe4", capture_output=True, check=True)
         self.assertEqual(done.stdout, b"\xff\r\n[Scuba Filter: GitHub token removed]\r\n\x00\xe4")
         self.assertEqual(done.stderr.decode().strip(), "scuba-filter: removed 1 key (GitHub token)")
+
+
+class CommandLine(unittest.TestCase):
+    def test_version_matches_installed_plugin(self):
+        manifest = json.loads((ROOT / '.claude-plugin' / 'plugin.json').read_text(encoding='utf-8'))
+        commands = [[sys.executable, str(ROOT / 'scuba_filter.py')]]
+        native = ROOT / 'blood' / 'scuba-filter-hook'
+        if native.is_file():
+            commands.append([str(native)])
+        for command in commands:
+            result = subprocess.run([*command, '--version'], input='unused', text=True, capture_output=True, check=True)
+            self.assertEqual(result.stdout.strip(), 'Scuba Filter ' + manifest['version'])
+
+    def test_repository_count_keeps_tracked_files_separate(self):
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        command = re.search(
+            r"`(git [^`]*\| python3 scuba_filter.py > /dev/null)`", readme
+        )[1]
+        with tempfile.TemporaryDirectory() as folder:
+            root = pathlib.Path(folder)
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            for name in ("-", "one", "two words"):
+                (root / name).write_text("DB_PASSWORD=sunflower", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=root, check=True)
+            result = subprocess.run(
+                [
+                    "bash",
+                    "-c",
+                    command.replace("python3 scuba_filter.py", '"$1" "$2"'),
+                    "count",
+                    sys.executable,
+                    str(ROOT / "scuba_filter.py"),
+                ],
+                cwd=root,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertEqual(
+                result.stderr.strip(), "scuba-filter: removed 3 keys (secret)"
+            )
 
 
 class Hook(unittest.TestCase):
@@ -306,7 +349,8 @@ class Hook(unittest.TestCase):
         self.assertNotIn(self.key, err)
 
     def test_a_hook_that_can_not_start_stops_the_call(self):
-        self.assertEqual({handler["onFailure"] for groups in HOOKS.values() for group in groups for handler in group["hooks"]}, {"block"})
+        for name in ("PreToolUse", "PostToolUse", "PostToolUseFailure"):
+            self.assertEqual(HOOKS[name][0]["hooks"][0]["onFailure"], "block")
 
     def test_files_of_the_project_are_not_imported(self):
         with tempfile.TemporaryDirectory() as folder:
