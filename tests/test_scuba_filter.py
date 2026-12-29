@@ -21,9 +21,13 @@ def hook(event, **env):
     """Runs the hook as Claude Code does: the command from hooks.json, the event on standard input."""
     [group] = HOOKS.get(event["hook_event_name"], HOOKS["PostToolUse"])
     [handler] = group["hooks"]
-    shell = "bash" if os.name == "nt" else "sh"
-    done = subprocess.run([shell, "-c", handler["command"]], input=json.dumps(event).encode(), capture_output=True,
-                          env={**os.environ, "CLAUDE_PLUGIN_ROOT": str(ROOT), **env})
+    # Git for Windows provides sh. The Windows bash launcher may start WSL instead.
+    done = subprocess.run(
+        ["sh", "-c", handler["command"]],
+        input=json.dumps(event).encode(),
+        capture_output=True,
+        env={**os.environ, "CLAUDE_PLUGIN_ROOT": str(ROOT), **env},
+    )
     return done.returncode, done.stdout.decode(), done.stderr.decode()
 
 
@@ -165,12 +169,12 @@ class CommandLine(unittest.TestCase):
             subprocess.run(["git", "add", "."], cwd=root, check=True)
             result = subprocess.run(
                 [
-                    "bash",
+                    "sh",
                     "-c",
                     command.replace("python3 scuba_filter.py", '"$1" "$2"'),
                     "count",
-                    sys.executable,
-                    str(ROOT / "scuba_filter.py"),
+                    pathlib.Path(sys.executable).as_posix(),
+                    (ROOT / "scuba_filter.py").as_posix(),
                 ],
                 cwd=root,
                 stdin=subprocess.DEVNULL,
