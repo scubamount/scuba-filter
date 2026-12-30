@@ -2,11 +2,11 @@
 
 `hook.py` starts Python for every tool call. This folder holds the three hook events in one executable. It reads the same JSON on standard input. It writes no files. The comparison below lists the cases where the programs differ.
 
-`hooks/build.sh` builds the executable on session start if Blood 0.0.23 and Clang are on PATH and the plugin has no executable yet. It checks a made-up password before publishing the build. `hooks/run.sh` prefers the executable and uses Python when it is absent. The module sends UTF-8 text on standard input with `--text`. Both programs use the same rules.
+`hooks/build.sh` builds the executable on session start if Blood 0.0.28 and Clang are on PATH and the plugin has no executable yet. It checks a made-up password before publishing the build. `hooks/run.sh` prefers the executable and uses Python when it is absent. The module sends UTF-8 text on standard input with `--text`. Both programs use the same rules.
 
 ## Build and run
 
-You need [Blood](https://github.com/anomalyco/blood) 0.0.23 and Clang. The finished program needs neither, and no Python. From this folder:
+You need [Blood](https://github.com/anomalyco/blood) 0.0.28 and Clang. The finished program needs neither, and no Python. From this folder:
 
 ```sh
 make build
