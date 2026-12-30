@@ -5,7 +5,7 @@
 ## Commands
 
 - Filter text: `some-command 2>&1 | python3 scuba_filter.py`. The clean text goes to standard output. The number and the kinds of the keys go to standard error.
-- Install the plugin: `claude plugin marketplace add scubamount/scuba-filter`, then `claude plugin install scuba-filter@scuba-filter`. Use Claude Code with mods, `sh` and `python3`. With Blood 0.0.23 and Clang the first session builds a native hook.
+- Install the plugin: `claude plugin marketplace add scubamount/scuba-filter`, then `claude plugin install scuba-filter@scuba-filter`. Use Claude Code with mods, `sh` and `python3`. With Blood 0.0.28 and Clang the first session builds a native hook.
 - Check the active checkout with the real Claude Code CLI and synthetic values: `python3 tests/live.py --redaction`. Python tests: `python3 -m unittest discover tests`.
 
 ## When you see a placeholder

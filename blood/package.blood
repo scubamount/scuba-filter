@@ -1,7 +1,7 @@
 Package {
     name: "filter"
     version: "0.1.3"
-    toolchain: "0.0.23"
+    toolchain: "0.0.28"
     entry: "filter.main"
     ffi: Ffi {
         symbols: ["filter_home"]
