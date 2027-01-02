@@ -11,7 +11,7 @@
 - The answer to Claude Code, or the text on standard output.
 - Python may store its compiled form of `scuba_filter.py` in `__pycache__` next to it.
 
-With Blood 0.0.28 and Clang on PATH, the session start hook builds `blood/scuba-filter-hook` in the plugin directory. Otherwise the plugin uses `python3`. Scuba Filter keeps no log and makes no network requests. When it reports a key, it names the kind and never the key.
+With Blood 0.0.30 and Clang on PATH, the session start hook builds `blood/scuba-filter-hook` in the plugin directory. Otherwise the plugin uses `python3`. Scuba Filter keeps no log and makes no network requests. When it reports a key, it names the kind and never the key.
 
 ## What it does not protect from
 
