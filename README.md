@@ -15,7 +15,7 @@ The file itself stays unchanged. The plugin and the command-line filter use the 
 
 ### Claude Code
 
-Use Claude Code with mod support (tested on 2.1.348), `sh` and Python 3.9+ as `python3`. On Windows you need Git Bash with `sh` on PATH. On macOS and Linux, if [Blood 0.0.28](https://github.com/anomalyco/blood) and Clang are on PATH, the first session builds the faster hook locally. Otherwise the plugin uses Python. It downloads no compiler.
+Use Claude Code with mod support (tested on 2.1.348), `sh` and Python 3.9+ as `python3`. On Windows you need Git Bash with `sh` on PATH. On macOS and Linux, if [Blood 0.0.30](https://github.com/anomalyco/blood) and Clang are on PATH, the first session builds the faster hook locally. Otherwise the plugin uses Python. It downloads no compiler.
 
 ```bash
 claude plugin marketplace add scubamount/scuba-filter

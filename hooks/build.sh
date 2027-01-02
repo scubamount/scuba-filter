@@ -5,7 +5,7 @@ cd "$CLAUDE_PLUGIN_ROOT/blood" || exit 0
 [ ! -x ./scuba-filter-hook ] || exit 0
 command -v blood >/dev/null && command -v clang >/dev/null || exit 0
 case $(blood --version 2>/dev/null) in
-    'blood 0.0.28 '*) ;;
+    'blood 0.0.30 '*) ;;
     *) exit 0 ;;
 esac
 tmp=$(mktemp -d .build.XXXXXXXX) || exit 0
